@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.8.6",
+    "date": "2026-12-05",
+    "changes": [
+      "The new Channel insights page now shows engaged views. YouTube rebuilt that page so that it loads in a different way, which RealView could not read at all, so everything on it had stayed as raw views.",
+      "On that page the main Views card, its graph and the figures shown on hover, the 48 hour views card, Watched right now, Top content and the latest video's views are all converted, and each one is renamed to say Engaged views.",
+      "The same goes for a single video's insights page: its main card, including the graph since the video was published, and its 48 hour card.",
+      "Top content and Watched right now are put in order by engaged views.",
+      "Cards on those pages that split views by traffic source, country or audience are not converted yet. They keep YouTube's own figures and still say Views, so nothing is labelled as engaged that is not."
+    ]
+  },
+  {
     "version": "1.8.5",
     "date": "2026-11-15",
     "changes": [

@@ -26,8 +26,9 @@ Enter.
 **5. Choose the folder.** Select the `RealView-extension` folder itself — not the zip file, and
 not a file inside it. RealView now appears in your list of extensions.
 
-**6. Check it worked.** Go to <https://studio.youtube.com> and open Analytics. The main card
-should read "Engaged views" instead of "Views", and the graph should be red.
+**6. Check it worked.** Go to <https://studio.youtube.com> and open Insights (Analytics, on a
+channel that still has the older layout). The main card should read "Engaged views" instead of
+"Views", and the graph should be red.
 
 The number will be lower than the Views figure you saw before. That is expected, and is the whole
 point: it leaves out people who clicked away within the first few seconds.
@@ -87,6 +88,12 @@ On the channel this was built against the difference is real: over 365 days the 
 
 - **Analytics** — the headline metric card, its comparison figure and daily chart, the sentence
   above the cards, and every table's view column. Channel, video and playlist scopes.
+- **The Insights overview** — the page Studio now opens Analytics on, for a channel and for a
+  single video (`/analytics/hub_overview`). The main Views card with its graph, axis and the
+  figure shown on hovering each point; the 48 hour views card; Watched right now; Top content;
+  and the views row of the latest-video card. Each converted card is renamed in the same step,
+  and the two lists are put in order by their engaged figures. See
+  [The Insights overview](#the-insights-overview) for how, and for what is left raw.
 - **Realtime** — the 48-hour card, including its hourly chart and its top-videos table, queried
   over exactly the hours the card draws. The card is recognised by its shape, a chart of time
   buckets with a table beside it in the same card, not only by its name, and each table follows
@@ -175,6 +182,7 @@ technique for each:
 | `yta_web/get_screen` | Analytics screens, including the realtime card | The request names no metric and the server always answers raw, so the response is held and its figures are substituted |
 | `yta_web/get_cards` | Analytics card data | Same |
 | `creator/list_creator_videos` | The Content tab's video list | Same, except no engaged figure exists in the response at all, so lifetime counts are looked up per video |
+| `browse` | The Insights overview, over `fetch` | The response is a page already laid out, figures as text. Each card that can be recognised is rebuilt whole from figures asked of `join` |
 
 Where a request names its own metric, asking for a different one is enough and the answer is
 renamed back so the caller's own bookkeeping still lines up. Where it does not, RealView holds
@@ -194,6 +202,54 @@ labels both live in the same payload: those are renamed together, which is why t
 "Engaged views" on its own. Everywhere else the wording is corrected in the page by
 `relabel.js`, and only once the interceptor confirms every figure on that screen really was
 converted.
+
+### The Insights overview
+
+Studio's redesigned Insights pages are not built from the analytics endpoints. The whole page
+comes from `youtubei/v1/browse`, requested with `fetch` rather than `XMLHttpRequest`, and it
+arrives ready to draw: every card is a view model holding its figure as text already formatted
+("4.3M"), its chart as a list of points, a hover card per point, and the marks on its axis.
+Nothing in it names a metric that could be swapped, and nothing the extension read before ever
+saw it, which is why 1.8.5 left the page entirely raw.
+
+So `fetch` is read for that one address. A response that is not an Insights page is handed back
+without being parsed. For one that is, each card is recognised by its shape and by the link it
+opens when clicked, which names its entity, metric and period in plain enumerated values
+whatever language the page is in. The engaged figures are asked of `join` in a single request,
+signed with the headers of the page's own request and carrying the context read out of its
+(compressed) body, and each recognised card is written again:
+
+- **The main Views card.** A day-by-day chart is asked for over exactly the days it draws; the
+  figure above is their sum. A video's "since published" chart is a running total, rebuilt from
+  the same day and hour buckets as on the other screens. The axis keeps as many marks as Studio
+  drew and is spaced to the new tallest point, and every hover card is rewritten. The mark
+  beside the figure - above, below or about the usual - is judged again from the channel's own
+  engaged history, and only where Studio drew one. The band Studio draws behind a
+  since-published line is dropped, since it was modelled on raw views.
+- **48 hour views.** Asked for by the hour over the hours the bars cover.
+- **Watched right now.** Each video over those same hours.
+- **Top content.** Each video over the period the card names.
+- **The latest video's views.** From the hour the video was published, which the video list
+  supplies, to this one - not its whole life, since a video can be watched before it is published.
+
+A figure is written back in the style of the one it replaces: in full where Studio wrote it in
+full ("113,196"), shortened to one decimal where Studio shortened it ("837.0K"), cutting the
+decimal off rather than rounding it, as Studio does.
+
+The cards refresh themselves through the same address, and so do the period buttons, so a
+refresh is converted exactly as the first load was.
+
+Each card stands alone. One whose query fails, or that this cannot place, is left exactly as
+Studio sent it, with Studio's wording. That currently includes the cards that break views down
+by something named only in words - traffic sources ("How viewers find your content"),
+demographics, geographies: their rows carry a translated name and no identifier to ask about,
+so they keep the raw figures and still say Views. The drilldown each card opens is one of the
+older screens, and is converted as those are.
+
+The wording of these cards is corrected in the payload, together with the figures, so
+`relabel.js` leaves them alone: a verdict reached for some other screen must not caption them.
+
+If the conversion has not finished within twelve seconds the page is served as Studio sent it.
 
 ### Charts that run to this moment
 
@@ -354,14 +410,16 @@ after a Studio update:
   is not converted.
 - `not handled: /youtubei/v1/...` names a Studio request that no converter reads, once per
   address.
-- `requested with fetch, which RealView does not read: ...` names a Studio request made with
-  `fetch`. Only `XMLHttpRequest` is intercepted, so a screen that moves to `fetch` stays raw
-  until the interceptor is taught to read it. `fetch` is watched for this report, never patched.
+- `requested with fetch, which RealView does not read: ...` names an analytics request made with
+  `fetch`. Of the requests Studio makes that way only the Insights overview's is read, so a
+  screen that moves to `fetch` stays raw until the interceptor is taught to read it.
+- `insights cards: ...` names the cards an Insights overview carried, and `insights converted`
+  lists which of them were rebuilt and which were left because their query failed.
 
 There is also a switch for narrowing a problem down to one surface. In the console on any Studio
 page:
 
-    chrome.storage.sync.set({ skip: 'screen,cards,videos,join' })
+    chrome.storage.sync.set({ skip: 'screen,cards,videos,join,insights' })
 
 Any subset of those names is left entirely alone until you set it back to `''`.
 
@@ -370,7 +428,7 @@ Any subset of those names is left entirely alone until you set it back to `''`.
 | File | Runs in | Purpose |
 | --- | --- | --- |
 | `manifest.json` | — | Manifest V3 declaration |
-| `interceptor.js` | page context | Swaps and substitutes the view figures |
+| `interceptor.js` | page context | Swaps and substitutes the view figures, and rebuilds the Insights overview's cards |
 | `bridge.js` | isolated world | Mirrors saved settings onto `<html>` |
 | `relabel.js` | isolated world | Corrects the wording Studio writes itself |
 | `charts.css` | isolated world | Paints the charts red |
@@ -394,7 +452,11 @@ suite covers each conversion technique, the parallel query, the cache, the four-
 a failing query, the figures one is answered from and the quarter of an hour they last, the retries
 behind it, an error from Studio, the disabled state, the exact event sequence a rewritten response
 is delivered with, an exception inside the extension, and the fault limit standing the extension
-down — still serving what it remembers and asking for nothing.
+down — still serving what it remembers and asking for nothing. The Insights overview is covered
+through a `fetch` the harness hands in: cards in the shapes Studio sends, asked for with a real
+`Request` whose body is compressed as Studio's is, and checked card by card - the figure, the
+points, the axis, the hover cards, the wording, the order of a list, and that a card whose query
+fails comes back exactly as it was sent.
 
 `test/changelog.test.js` checks `src/changelog.json` itself — every entry has a three-number
 version, a real date and some plain-English changes, the entries run newest first with no version
