@@ -2837,6 +2837,24 @@ test('insights: a card whose query fails is left exactly as Studio sent it', asy
   assert.strictEqual(cards['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'].topContent.sectionHeaderViewModel.headline.content, 'Engaged views', 'while the card that was answered is converted');
 });
 
+test('insights: a chart whose figure cannot be found is left whole, not half converted', async () => {
+  const queries = [];
+  const page = hubMetricCard();
+  // The figure written some other way than the overview writes it.
+  const holder = page.cardViewModel.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items;
+  holder[0] = { trendMetricViewModel: { value: { content: '4.0M' }, delta: { content: '1.1M' } } };
+  const sent = JSON.stringify(hubPage([page]));
+  const env = hubEnvironment(sent, { 'yta_web/join': hubJoin(queries) });
+  const { response, payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'];
+
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views', 'a raw figure is never captioned as an engaged one');
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), [900, 1200, 3000, 2100, 800, 700, 600], 'and the line still agrees with it');
+  assert.strictEqual(queries.length, 0, 'nothing is asked for a card that cannot be rebuilt');
+  assert.ok(response, 'and the page still gets its response');
+});
+
 test('insights: a breakdown named only in words is left raw and says so', async () => {
   const queries = [];
   const env = hubEnvironment(hubPage([hubTrafficCard()]), { 'yta_web/join': hubJoin(queries) });

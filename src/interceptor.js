@@ -2760,6 +2760,13 @@
       var restricts = entityRestricts(entry.entity);
       var points = hubPoints(shape.chart);
       if (!restricts || !points) return;
+      // A chart card is rebuilt whole or not at all. Where the figure above
+      // the chart is written in a way this does not know, redrawing the line
+      // and renaming the card would leave a raw figure captioned as engaged.
+      if (!hubHeadlineMetric(entry.card)) {
+        log('insights: left raw, a chart whose figure this cannot find: ' + String(entry.card.accessibilityId || '?'));
+        return;
+      }
       var prefix = 'rv_hub_' + index + '_';
       var keys = {};
 
