@@ -2370,7 +2370,7 @@ function hubMetricCard(options = {}) {
   const raw = options.raw || [900, 1200, 3000, 2100, 800, 700, 600];
   const days = raw.map((value, index) => pacificDayStart(index - raw.length));
   const entity = options.entity || { entity_type: 'CHANNEL', entity_id: CHANNEL, channelId: CHANNEL };
-  const metric = { value: { content: options.headline || '9.3K' }, valueSize: 'SIMPLE_METRIC_VALUE_SIZE_LARGE' };
+  const metric = { value: { content: options.headline || '9.3K' }, valueSize: options.size || 'SIMPLE_METRIC_VALUE_SIZE_LARGE' };
   if (options.icon !== false) {
     metric.icon = hubIcon('YTICON_FILL_ARROW_UP_CIRCLE_S24');
     metric.iconColorToken = { ytSysColorBaselineReference: 'YT_SYS_COLOR_BASELINE_REFERENCE_THEMED_GREEN' };
@@ -2395,7 +2395,75 @@ function hubMetricCard(options = {}) {
         }
       },
       accessibilityId: options.id || 'analytics_hub.FEanalytics_hub_channel_overview.key_metric_views',
-      rendererContext: hubTap(Object.assign({ time_period: options.period || 'week', metric: 'EXTERNAL_VIEWS', dimension: 'VIDEO', explore_type: 'TABLE_AND_CHART' }, entity))
+      rendererContext: hubTap(Object.assign({ time_period: options.period || 'week', metric: 'EXTERNAL_VIEWS', dimension: 'VIDEO', explore_type: 'TABLE_AND_CHART' }, entity, options.params || {}))
+    }
+  };
+}
+
+// The Content tab's card for one kind of content: the same card as the
+// overview's, with its figure written medium and the kind named in its link.
+function hubContentCard(kind, options = {}) {
+  return hubMetricCard(Object.assign({
+    id: 'analytics_hub.FEanalytics_hub_channel_content.video_views',
+    size: 'SIMPLE_METRIC_VALUE_SIZE_MEDIUM',
+    params: { ur_dimensions: 'CREATOR_CONTENT_TYPE', ur_values: "'" + kind + "'", ur_inclusive_starts: '', ur_exclusive_ends: '', granularity: 'DAY' }
+  }, options));
+}
+
+// A small tile beside a tab's main card: no header, its name written in the
+// body beside a small figure.
+function hubTile() {
+  const page = hubMetricCard({ id: 'analytics_hub.video_reach_views', icon: false });
+  const card = page.cardViewModel;
+  delete card.topContent;
+  const figure = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+  figure.valueSize = 'SIMPLE_METRIC_VALUE_SIZE_SMALL';
+  card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items.unshift({ basicContentViewModel: { paragraphs: [{ headline: { content: 'Views' } }] } });
+  return page;
+}
+
+// The Content tab's card for every kind of content at once: a line and a
+// total for each, named only in words.
+function hubSplitCard(lines) {
+  const names = Object.keys(lines);
+  const count = lines[names[0]].length;
+  const days = lines[names[0]].map((value, index) => pacificDayStart(index - count));
+  const sum = (values) => values.reduce((a, b) => a + b, 0);
+  return {
+    cardViewModel: {
+      topContent: { sectionHeaderViewModel: { headline: { content: 'Views' }, sublabel: { content: 'Last 7 days' } } },
+      bodyContent: {
+        linearLayoutViewModel: {
+          items: [
+            {
+              linearLayoutViewModel: {
+                items: names.map((name) => ({
+                  simpleMetricViewModel: { value: { content: sum(lines[name]).toLocaleString('en-US') }, subtitle: hubText(name), valueSize: 'SIMPLE_METRIC_VALUE_SIZE_SMALL', legendIcon: 'YTICON_FILL_CIRCLE_S24' }
+                }))
+              }
+            },
+            {
+              lineChartViewModel: {
+                series: names.map((name) => ({ label: name, dataPoints: lines[name].map((value, index) => ({ domain: days[index], measure: value })) })),
+                primaryMeasureAxis: { ticks: [{ value: 0, label: '0' }, { value: 1000, label: '1,000' }, { value: 2000, label: '2,000' }] },
+                dataHovercards: days.map((day, index) => ({
+                  domainValue: day,
+                  hovercard: {
+                    hoverCardViewModel: {
+                      title: { content: 'Day ' + index },
+                      items: names.map((name) => ({ listItemViewModel: { title: hubText(name), trailingLabel: hubText(lines[name][index].toLocaleString('en-US')) } }))
+                    }
+                  },
+                  accessibilityLabel: 'Day ' + index + ', ' + names.map((name) => name + ': ' + lines[name][index].toLocaleString('en-US')).join(', ')
+                })),
+                accessibilityLabel: 'Views'
+              }
+            }
+          ]
+        }
+      },
+      accessibilityId: 'analytics_hub.FEanalytics_hub_channel_content.views_by_content_type',
+      rendererContext: hubTap({ time_period: 'week', metric: 'EXTERNAL_VIEWS', dimension: 'CREATOR_CONTENT_TYPE', explore_type: 'TABLE_AND_CHART', entity_type: 'CHANNEL', entity_id: CHANNEL, channelId: CHANNEL })
     }
   };
 }
@@ -2853,6 +2921,145 @@ test('insights: a chart whose figure cannot be found is left whole, not half con
   assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), [900, 1200, 3000, 2100, 800, 700, 600], 'and the line still agrees with it');
   assert.strictEqual(queries.length, 0, 'nothing is asked for a card that cannot be rebuilt');
   assert.ok(response, 'and the page still gets its response');
+});
+
+test('insights: a Content tab card is rebuilt, figure and line, for its own kind of content', async () => {
+  const queries = [];
+  const week = [500, 600, 1500, 1200, 400, 300, 200];
+  const perDay = (id, index, count, key) => (/series$/.test(key) ? week[index] : 100);
+  const env = hubEnvironment(hubPage([hubContentCard('VIDEO_ON_DEMAND')]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.video_views'];
+
+  const metric = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+  assert.strictEqual(metric.value.content, '4.7K', 'the figure is replaced although it is not written large');
+  assert.strictEqual(metric.valueSize, 'SIMPLE_METRIC_VALUE_SIZE_MEDIUM');
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), week, 'and agrees with the line under it');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Engaged views');
+
+  const asked = [];
+  queries.forEach((sent) => sent.body.nodes.forEach((node) => asked.push(node.value.query)));
+  assert.ok(asked.length >= 2, 'the days and the history behind the mark are both asked for');
+  asked.forEach((query) => {
+    const kind = query.restricts.find((each) => each.dimension.type === 'CREATOR_CONTENT_TYPE');
+    assert.deepStrictEqual(kind && kind.inValues, ['VIDEO_ON_DEMAND'], 'every query is narrowed to the kind of content the card shows');
+    assert.strictEqual(query.metrics[0].type, 'ENGAGED_VIEWS');
+  });
+});
+
+test('insights: a card narrowed in a way that cannot be asked for is left raw', async () => {
+  const queries = [];
+  const page = hubContentCard('VIDEO_ON_DEMAND', { params: { ur_dimensions: 'VIDEO_PUBLISH_DATE', ur_values: '', ur_inclusive_starts: '20260908', ur_exclusive_ends: '20261207' } });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.video_views'];
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views', "the whole channel's figures are never written into it");
+  assert.strictEqual(queries.length, 0);
+});
+
+test('insights: a small tile is rebuilt and renamed where its name is written', async () => {
+  const queries = [];
+  const week = [500, 600, 1500, 1200, 400, 300, 200];
+  const perDay = (id, index, count, key) => (/series$/.test(key) ? week[index] : 100);
+  const env = hubEnvironment(hubPage([hubTile()]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.video_reach_views'];
+  const left = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items;
+  assert.strictEqual(left[1].simpleMetricViewModel.value.content, '4.7K');
+  assert.strictEqual(left[0].basicContentViewModel.paragraphs[0].headline.content, 'Engaged views');
+  assert.deepStrictEqual(card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints.map((point) => point.measure), week);
+});
+
+// What each kind of content really counted, raw and engaged, a day at a time.
+const HUB_SPLIT_RAW = {
+  VIDEO_ON_DEMAND: [300, 100, 200, 100, 100, 100, 100],
+  SHORTS: [900, 1200, 3000, 2100, 800, 700, 600],
+  LIVE_STREAM: [0, 0, 0, 0, 0, 0, 0]
+};
+const HUB_SPLIT_ENGAGED = {
+  VIDEO_ON_DEMAND: [150, 50, 100, 50, 50, 50, 50],
+  SHORTS: [90, 120, 300, 210, 80, 70, 60],
+  LIVE_STREAM: [0, 0, 0, 0, 0, 0, 0]
+};
+
+function hubSplitDays(id, index, count, key) {
+  const match = key.match(/_(VIDEO_ON_DEMAND|SHORTS|LIVE_STREAM)_(raw|engaged)$/);
+  if (!match) return 7;
+  return (match[2] === 'raw' ? HUB_SPLIT_RAW : HUB_SPLIT_ENGAGED)[match[1]][index];
+}
+
+test('insights: a chart by kind of content gives each line the engaged views of its own kind', async () => {
+  const queries = [];
+  // Named in words alone, and not in the order the kinds are asked for.
+  const page = hubSplitCard({ Shorts: HUB_SPLIT_RAW.SHORTS, Videos: HUB_SPLIT_RAW.VIDEO_ON_DEMAND, Live: HUB_SPLIT_RAW.LIVE_STREAM });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries, { perDay: hubSplitDays }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.views_by_content_type'];
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+
+  const drawn = {};
+  chart.series.forEach((series) => { drawn[series.label] = series.dataPoints.map((point) => point.measure); });
+  assert.deepStrictEqual(drawn, { Shorts: HUB_SPLIT_ENGAGED.SHORTS, Videos: HUB_SPLIT_ENGAGED.VIDEO_ON_DEMAND, Live: HUB_SPLIT_ENGAGED.LIVE_STREAM });
+
+  const totals = {};
+  card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items.forEach((item) => {
+    totals[item.simpleMetricViewModel.subtitle.content] = item.simpleMetricViewModel.value.content;
+  });
+  assert.deepStrictEqual(totals, { Shorts: '930', Videos: '500', Live: '0' }, 'the total beside each name is the sum of its own line');
+
+  const hover = chart.dataHovercards[2];
+  const rows = hover.hovercard.hoverCardViewModel.items.map((item) => item.listItemViewModel.title.content + ' ' + item.listItemViewModel.trailingLabel.content);
+  assert.deepStrictEqual(rows, ['Shorts 300', 'Videos 100', 'Live 0']);
+  assert.strictEqual(hover.accessibilityLabel, 'Day 2, Shorts: 300, Videos: 100, Live: 0');
+
+  assert.deepStrictEqual(chart.primaryMeasureAxis.ticks.map((tick) => tick.value), [0, 150, 300], 'the axis is spaced to the tallest line');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Engaged views');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.sublabel.content, 'Last 7 days');
+
+  const raw = hubQuery(queries, (query) => query.metrics[0].type === 'EXTERNAL_VIEWS');
+  assert.ok(raw, 'the raw views of each kind are asked for, to tell the lines apart');
+});
+
+test('insights: a chart by kind of content whose lines cannot be told apart is left raw', async () => {
+  const queries = [];
+  // A line that matches none of the kinds the figures can be asked for.
+  const page = hubSplitCard({ Videos: HUB_SPLIT_RAW.VIDEO_ON_DEMAND, Podcasts: [40, 40, 40, 40, 40, 40, 40], Live: HUB_SPLIT_RAW.LIVE_STREAM });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries, { perDay: hubSplitDays }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.views_by_content_type'];
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), HUB_SPLIT_RAW.VIDEO_ON_DEMAND, 'not even the line that could be placed is touched');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views');
+  assert.strictEqual(card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel.value.content, '1,000');
+});
+
+test('insights: a chart that is not drawn a day at a time is left raw', async () => {
+  const queries = [];
+  const page = hubMetricCard();
+  const points = page.cardViewModel.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints;
+  // A point a week.
+  points.forEach((point, index) => { point.domain = pacificDayStart(-70 + index * 7); });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'];
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views');
+  assert.strictEqual(queries.length, 0, "a day's figure is never drawn as a week's");
+});
+
+test('insights: a day with nothing counted stays empty rather than becoming a nought', async () => {
+  const queries = [];
+  const page = hubContentCard('VIDEO_ON_DEMAND', { icon: false });
+  const points = page.cardViewModel.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints;
+  delete points[0].measure;
+  const perDay = (id, index) => (index === 0 ? 0 : 50);
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.video_views'];
+  const drawn = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints;
+  assert.strictEqual(drawn[0].measure, undefined);
+  assert.deepStrictEqual(drawn.slice(1).map((point) => point.measure), [50, 50, 50, 50, 50, 50]);
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Engaged views');
 });
 
 test('insights: a breakdown named only in words is left raw and says so', async () => {
