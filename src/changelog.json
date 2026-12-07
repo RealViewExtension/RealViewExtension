@@ -1,5 +1,18 @@
 [
   {
+    "version": "1.8.7",
+    "date": "2026-12-07",
+    "changes": [
+      "The Content tab of the new Channel insights page now shows engaged views. In 1.8.6 its main card was renamed Engaged views and its graph was redrawn, but the number above the graph was still YouTube's raw view count.",
+      "The Videos, Shorts and Live filters on that tab each show engaged views for that kind of content alone, whichever period is chosen.",
+      "With All selected, the graph that splits views into Videos, Shorts and Live is converted line by line, along with the total beside each name.",
+      "Top videos, Top Shorts and Top live streams on that tab are counted in engaged views and put in order by them.",
+      "On a single video's Reach tab, the small Views tile is converted and renamed.",
+      "A card is only renamed Engaged views when the number on it was replaced as well. If RealView cannot find a card's number, the whole card is left as YouTube sent it and keeps saying Views.",
+      "Still not converted on these pages: the cards that split views by traffic source, country, age or gender, and Typical views. They keep YouTube's figures and still say Views."
+    ]
+  },
+  {
     "version": "1.8.6",
     "date": "2026-12-05",
     "changes": [

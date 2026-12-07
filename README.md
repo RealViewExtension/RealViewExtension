@@ -94,6 +94,10 @@ On the channel this was built against the difference is real: over 365 days the 
   and the views row of the latest-video card. Each converted card is renamed in the same step,
   and the two lists are put in order by their engaged figures. See
   [The Insights overview](#the-insights-overview) for how, and for what is left raw.
+- **The other Insights tabs** — the Content tab (`/analytics/hub_content`): the Views card under
+  each of its Videos, Shorts and Live filters, counted for that kind of content alone; the chart
+  that splits views by kind of content under All; and the Top videos, Top Shorts and Top live
+  streams lists. On a video's Reach tab, the small Views tile.
 - **Realtime** — the 48-hour card, including its hourly chart and its top-videos table, queried
   over exactly the hours the card draws. The card is recognised by its shape, a chart of time
   buckets with a table beside it in the same card, not only by its name, and each table follows
@@ -239,11 +243,37 @@ decimal off rather than rounding it, as Studio does.
 The cards refresh themselves through the same address, and so do the period buttons, so a
 refresh is converted exactly as the first load was.
 
+The other tabs of these pages are built from the same cards, with three differences that 1.8.6
+missed, which left the Content tab's card renamed and redrawn over a figure that was still raw:
+
+- **The figure is not always written large.** The Content tab writes it medium and the small
+  tiles beside a tab's main card write it small, so it is found by where it stands - the first
+  figure in the card outside its chart - and not by its size. A chart card whose figure cannot be
+  found is left whole: redrawing the line and renaming the card would caption a raw figure as
+  engaged. A small tile has no header and is named in its body, in the same word as its line, so
+  that is where it is renamed.
+- **A card can be narrowed to one kind of content.** The Views cards under the Content tab's
+  Videos, Shorts and Live filters say so in the link they open (`ur_dimensions`, `ur_values`),
+  and every query for such a card - its days, the history behind its mark, a list beside it -
+  carries the same restriction. A narrowing this does not know how to ask for leaves the card
+  raw rather than filled with the whole channel's figures.
+- **One chart can hold a line per kind of content.** Under All, the Views card draws Videos,
+  Shorts and Live as three lines named only in words. The engaged days of each kind are asked
+  for, and so are the raw ones: a line is given to the kind whose raw days it draws, which
+  needs no translation and no trust in the order. A line that matches no kind, or could be
+  either of two, leaves the card raw. The total beside each name and the rows of each hover
+  card are matched to their line by that shared name.
+
+A chart is only filled a day at a time where its points are a day apart, and a point Studio
+sent with no figure at all - the days before a channel's first view, on a lifetime chart - is
+left empty rather than drawn as a nought.
+
 Each card stands alone. One whose query fails, or that this cannot place, is left exactly as
 Studio sent it, with Studio's wording. That currently includes the cards that break views down
 by something named only in words - traffic sources ("How viewers find your content"),
 demographics, geographies: their rows carry a translated name and no identifier to ask about,
-so they keep the raw figures and still say Views. The drilldown each card opens is one of the
+so they keep the raw figures and still say Views. The Content tab's Typical views card is left
+raw as well. The drilldown each card opens is one of the
 older screens, and is converted as those are.
 
 The wording of these cards is corrected in the payload, together with the figures, so
@@ -456,7 +486,9 @@ down — still serving what it remembers and asking for nothing. The Insights ov
 through a `fetch` the harness hands in: cards in the shapes Studio sends, asked for with a real
 `Request` whose body is compressed as Studio's is, and checked card by card - the figure, the
 points, the axis, the hover cards, the wording, the order of a list, and that a card whose query
-fails comes back exactly as it was sent.
+fails comes back exactly as it was sent. The Content tab's cards are covered the same way: a
+figure written medium, the kind of content every query is narrowed to, the chart with a line
+per kind, a small tile, and each case that must be left raw.
 
 `test/changelog.test.js` checks `src/changelog.json` itself — every entry has a three-number
 version, a real date and some plain-English changes, the entries run newest first with no version
