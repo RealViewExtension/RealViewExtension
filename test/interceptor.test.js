@@ -2308,6 +2308,824 @@ test('a table that shares no card with a timestamp chart keeps the screen period
   assert.ok(!videoQuery.timeRange.unixTimeRange);
 });
 
+/* ------------------------------------------- the Insights overview pages */
+
+// The Insights overview arrives from youtubei/v1/browse over fetch, as cards
+// already laid out: figures as text, charts as points, a hover card a point.
+// These builders reproduce the shapes Studio sends, with made-up figures.
+const BROWSE_URL = 'https://studio.youtube.com/youtubei/v1/browse?prettyPrint=false';
+const PACIFIC = -8 * 3600;
+const VIDEO_A = 'aaaaaaaaaaa';
+const VIDEO_B = 'bbbbbbbbbbb';
+const VIDEO_C = 'ccccccccccc';
+
+function pacificDayStart(offsetDays) {
+  const today = Math.floor((Date.now() + PACIFIC * 1000) / DAY) * DAY - PACIFIC * 1000;
+  return today + offsetDays * DAY;
+}
+
+function pacificDateId(ms) {
+  const d = new Date(ms + PACIFIC * 1000);
+  return d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+}
+
+function hubText(content) {
+  return { content, styleRuns: [{ startIndex: 0, length: content.length, weightLabel: 'FONT_WEIGHT_MEDIUM' }] };
+}
+
+function hubTap(params) {
+  return {
+    commandContext: {
+      onTap: {
+        innertubeCommand: {
+          studioWebNavigationCommand: {
+            routeName: 'channel.analytics.hub_overview.explore',
+            routeParams: Object.keys(params).map((key) => ({ key, value: params[key] }))
+          }
+        }
+      }
+    }
+  };
+}
+
+function hubHover(domain, title, text, label) {
+  return {
+    domainValue: domain,
+    hovercard: {
+      hoverCardViewModel: {
+        title: { content: title },
+        metric: { simpleMetricViewModel: { value: { content: text }, valueSize: 'SIMPLE_METRIC_VALUE_SIZE_SMALL' } }
+      }
+    },
+    accessibilityLabel: label
+  };
+}
+
+function hubIcon(icon) {
+  return { sources: [{ customImageSource: { youtubeIconSource: { clientResource: { icon } } } }] };
+}
+
+// The key metric card: a figure, the mark judging it, and a line a day.
+function hubMetricCard(options = {}) {
+  const raw = options.raw || [900, 1200, 3000, 2100, 800, 700, 600];
+  const days = raw.map((value, index) => pacificDayStart(index - raw.length));
+  const entity = options.entity || { entity_type: 'CHANNEL', entity_id: CHANNEL, channelId: CHANNEL };
+  const metric = { value: { content: options.headline || '9.3K' }, valueSize: options.size || 'SIMPLE_METRIC_VALUE_SIZE_LARGE' };
+  if (options.icon !== false) {
+    metric.icon = hubIcon('YTICON_FILL_ARROW_UP_CIRCLE_S24');
+    metric.iconColorToken = { ytSysColorBaselineReference: 'YT_SYS_COLOR_BASELINE_REFERENCE_THEMED_GREEN' };
+    metric.iconTooltip = { tooltipViewModel: { tooltipText: 'About the same as the usual 8.0K – 9.9K' } };
+  }
+  return {
+    cardViewModel: {
+      topContent: { sectionHeaderViewModel: { headline: { content: 'Views' } } },
+      bodyContent: {
+        linearLayoutViewModel: {
+          items: [
+            { linearLayoutViewModel: { items: [{ simpleMetricViewModel: metric }] } },
+            {
+              lineChartViewModel: {
+                series: [{ label: 'Views', dataPoints: raw.map((value, index) => ({ domain: days[index], measure: value })) }],
+                primaryMeasureAxis: { ticks: [{ value: 0, label: '0' }, { value: 1000, label: '1.0K' }, { value: 2000, label: '2.0K' }, { value: 3000, label: '3.0K' }] },
+                dataHovercards: raw.map((value, index) => hubHover(days[index], 'Day ' + index, value.toLocaleString('en-US'), 'Day ' + index + ', Views: ' + value.toLocaleString('en-US'))),
+                accessibilityLabel: 'Views'
+              }
+            }
+          ]
+        }
+      },
+      accessibilityId: options.id || 'analytics_hub.FEanalytics_hub_channel_overview.key_metric_views',
+      rendererContext: hubTap(Object.assign({ time_period: options.period || 'week', metric: 'EXTERNAL_VIEWS', dimension: 'VIDEO', explore_type: 'TABLE_AND_CHART' }, entity, options.params || {}))
+    }
+  };
+}
+
+// The Content tab's card for one kind of content: the same card as the
+// overview's, with its figure written medium and the kind named in its link.
+function hubContentCard(kind, options = {}) {
+  return hubMetricCard(Object.assign({
+    id: 'analytics_hub.FEanalytics_hub_channel_content.video_views',
+    size: 'SIMPLE_METRIC_VALUE_SIZE_MEDIUM',
+    params: { ur_dimensions: 'CREATOR_CONTENT_TYPE', ur_values: "'" + kind + "'", ur_inclusive_starts: '', ur_exclusive_ends: '', granularity: 'DAY' }
+  }, options));
+}
+
+// A small tile beside a tab's main card: no header, its name written in the
+// body beside a small figure.
+function hubTile() {
+  const page = hubMetricCard({ id: 'analytics_hub.video_reach_views', icon: false });
+  const card = page.cardViewModel;
+  delete card.topContent;
+  const figure = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+  figure.valueSize = 'SIMPLE_METRIC_VALUE_SIZE_SMALL';
+  card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items.unshift({ basicContentViewModel: { paragraphs: [{ headline: { content: 'Views' } }] } });
+  return page;
+}
+
+// The Content tab's card for every kind of content at once: a line and a
+// total for each, named only in words.
+function hubSplitCard(lines) {
+  const names = Object.keys(lines);
+  const count = lines[names[0]].length;
+  const days = lines[names[0]].map((value, index) => pacificDayStart(index - count));
+  const sum = (values) => values.reduce((a, b) => a + b, 0);
+  return {
+    cardViewModel: {
+      topContent: { sectionHeaderViewModel: { headline: { content: 'Views' }, sublabel: { content: 'Last 7 days' } } },
+      bodyContent: {
+        linearLayoutViewModel: {
+          items: [
+            {
+              linearLayoutViewModel: {
+                items: names.map((name) => ({
+                  simpleMetricViewModel: { value: { content: sum(lines[name]).toLocaleString('en-US') }, subtitle: hubText(name), valueSize: 'SIMPLE_METRIC_VALUE_SIZE_SMALL', legendIcon: 'YTICON_FILL_CIRCLE_S24' }
+                }))
+              }
+            },
+            {
+              lineChartViewModel: {
+                series: names.map((name) => ({ label: name, dataPoints: lines[name].map((value, index) => ({ domain: days[index], measure: value })) })),
+                primaryMeasureAxis: { ticks: [{ value: 0, label: '0' }, { value: 1000, label: '1,000' }, { value: 2000, label: '2,000' }] },
+                dataHovercards: days.map((day, index) => ({
+                  domainValue: day,
+                  hovercard: {
+                    hoverCardViewModel: {
+                      title: { content: 'Day ' + index },
+                      items: names.map((name) => ({ listItemViewModel: { title: hubText(name), trailingLabel: hubText(lines[name][index].toLocaleString('en-US')) } }))
+                    }
+                  },
+                  accessibilityLabel: 'Day ' + index + ', ' + names.map((name) => name + ': ' + lines[name][index].toLocaleString('en-US')).join(', ')
+                })),
+                accessibilityLabel: 'Views'
+              }
+            }
+          ]
+        }
+      },
+      accessibilityId: 'analytics_hub.FEanalytics_hub_channel_content.views_by_content_type',
+      rendererContext: hubTap({ time_period: 'week', metric: 'EXTERNAL_VIEWS', dimension: 'CREATOR_CONTENT_TYPE', explore_type: 'TABLE_AND_CHART', entity_type: 'CHANNEL', entity_id: CHANNEL, channelId: CHANNEL })
+    }
+  };
+}
+
+function hubHourStart(hoursAgo) {
+  return Math.floor(Date.now() / HOUR) * HOUR - hoursAgo * HOUR;
+}
+
+// The 48-hour card: a figure written in full and a bar an hour.
+function hubRealtimeCard() {
+  const hours = [];
+  for (let i = 47; i >= 0; i--) hours.push(hubHourStart(i));
+  return {
+    cardViewModel: {
+      topContent: { sectionHeaderViewModel: { headline: { content: '48 hour views' } } },
+      bodyContent: {
+        linearLayoutViewModel: {
+          items: [
+            { linearLayoutViewModel: { items: [{ simpleMetricViewModel: { value: { content: '113,196' }, valueSize: 'SIMPLE_METRIC_VALUE_SIZE_LARGE' } }] } },
+            {
+              barChartViewModel: {
+                series: [{ dataPoints: hours.map((hour) => ({ domain: hour, measure: 2358, animated: false })) }],
+                primaryMeasureAxis: { ticks: [{ value: 0, label: '0' }, { value: 1500, label: '1,500' }, { value: 3000, label: '3,000' }] },
+                dataHovercards: hours.map((hour) => hubHover(hour, 'An hour', '2,358', 'An hour, 2,358'))
+              }
+            }
+          ]
+        }
+      },
+      accessibilityId: 'FEanalytics_hub_channel_overview.realtime_views.updating_live',
+      rendererContext: hubTap({ explore_type: 'LATEST_ACTIVITY', entity_type: 'CHANNEL', entity_id: CHANNEL, time_period: '4_weeks' })
+    }
+  };
+}
+
+function hubVideoRow(videoId, title, figure, divider) {
+  const row = {
+    title: hubText(title),
+    trailingLabel: hubText(figure),
+    rendererContext: {
+      commandContext: { onTap: { innertubeCommand: { browseEndpoint: { browseId: 'FEanalytics_hub_video_overview', canonicalBaseUrl: '/video/' + videoId + '/analytics/hub_overview' } } } }
+    }
+  };
+  if (divider) row.hasDividerBelow = true;
+  return { listItemViewModel: row };
+}
+
+function hubListCard(id, headline, sublabel, rows, params) {
+  const header = { headline: { content: headline } };
+  if (sublabel) header.sublabel = hubText(sublabel);
+  return {
+    cardViewModel: {
+      topContent: { sectionHeaderViewModel: header },
+      bodyContent: { linearLayoutViewModel: { items: rows } },
+      accessibilityId: id,
+      rendererContext: params ? hubTap(params) : {}
+    }
+  };
+}
+
+function hubTopContentCard() {
+  return hubListCard(
+    'analytics_hub.FEanalytics_hub_channel_overview.top_content', 'Top content', '‎⁨Views⁩ • ⁨Last 7 days⁩',
+    [hubVideoRow(VIDEO_A, 'Views on the news', '837.0K', true), hubVideoRow(VIDEO_B, 'Second', '827.2K', true), hubVideoRow(VIDEO_C, 'Third', '625.4K', false)],
+    { metric: 'EXTERNAL_VIEWS', dimension: 'VIDEO', time_period: 'week', entity_type: 'CHANNEL', entity_id: CHANNEL }
+  );
+}
+
+function hubWatchedNowCard() {
+  return hubListCard(
+    'analytics_hub.FEanalytics_hub_channel_overview.realtime_top_content.updating_live', 'Watched right now', null,
+    [hubVideoRow(VIDEO_A, 'First', '31.3K', true), hubVideoRow(VIDEO_B, 'Second', '15.7K', false)],
+    { explore_type: 'LATEST_ACTIVITY', entity_type: 'CHANNEL', entity_id: CHANNEL, time_period: '4_weeks' }
+  );
+}
+
+function hubSnapshotCard() {
+  const plain = (title, figure) => ({ listItemViewModel: { title: hubText(title), trailingLabel: hubText(figure) } });
+  const video = hubVideoRow(VIDEO_A, 'The newest video', '', false);
+  delete video.listItemViewModel.trailingLabel;
+  return hubListCard(
+    'analytics_hub.FEanalytics_hub_channel_overview.latest_video_snapshot', 'Recent video performance', 'First 5 days 1 hour',
+    [video, plain('Views', '90.9K'), plain('Thumbnail click-through rate', '5%'), plain('Average view duration', '6:00')],
+    null
+  );
+}
+
+// A card breaking views down by something only named in words.
+function hubTrafficCard() {
+  const row = (title, figure) => ({ listItemViewModel: { title: hubText(title), trailingLabel: hubText(figure) } });
+  return hubListCard(
+    'analytics_hub.FEanalytics_hub_channel_overview.how_viewers_find_videos', 'How viewers find your content', '‎⁨Views⁩ • ⁨Last 7 days⁩',
+    [row('YouTube search', '92%'), row('External', '8%')],
+    { metric: 'EXTERNAL_VIEWS', dimension: 'TRAFFIC_SOURCE_TYPE', time_period: 'week', entity_type: 'CHANNEL', entity_id: CHANNEL }
+  );
+}
+
+function hubPage(cards) {
+  return {
+    contents: {
+      twoColumnBrowseResultsRenderer: {
+        tabs: [{
+          tabRenderer: {
+            tabIdentifier: 'FEanalytics_hub_channel_overview',
+            content: { sectionListRenderer: { contents: [{ itemSectionRenderer: { contents: [{ adaptiveCardGridViewModel: { items: cards } }] } }] } }
+          }
+        }]
+      }
+    }
+  };
+}
+
+// The same cards as Studio sends them when one refreshes itself.
+function hubRefresh(cards) {
+  return {
+    onResponseReceivedActions: cards.map((card) => ({
+      reloadContinuationItemsCommand: {
+        targetId: 'overview_realtime_card',
+        continuationItems: [{ suspenseViewModel: { configs: [{ configKey: 'overview_realtime_card', suspenseContents: { contents: card } }] } }]
+      }
+    }))
+  };
+}
+
+async function gzip(text) {
+  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+// Stands in for Studio's own fetch: answers a browse request with the page
+// given, and notes what it was asked.
+function hubEnvironment(page, routes, options = {}) {
+  const fetched = [];
+  const nativeFetch = (input) => {
+    fetched.push(input);
+    const body = typeof page === 'string' ? page : JSON.stringify(page);
+    return Promise.resolve(new Response(body, { status: options.status || 200, headers: { 'content-type': 'application/json; charset=UTF-8' } }));
+  };
+  const env = createEnvironment(routes, Object.assign({ fetch: nativeFetch }, options));
+  env.fetched = fetched;
+  env.nativeFetch = nativeFetch;
+  return env;
+}
+
+// Asks the way Studio does: a Request carrying its headers and a compressed
+// body, with nothing passed beside it.
+async function hubFetch(env, context = { client: { clientName: 62, hl: 'en' } }) {
+  const request = new Request(BROWSE_URL, {
+    method: 'POST',
+    headers: { authorization: 'SAPISIDHASH test', 'content-type': 'application/json', 'content-encoding': 'gzip', 'x-goog-authuser': '0' },
+    body: await gzip(JSON.stringify({ context, browseId: 'FEanalytics_hub_channel_overview' }))
+  });
+  const response = await env.window.fetch(request);
+  return { response, payload: JSON.parse(await response.text()) };
+}
+
+function hubCardsOf(payload) {
+  const cards = {};
+  (function walk(node) {
+    if (node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.cardViewModel) cards[node.cardViewModel.accessibilityId] = node.cardViewModel;
+    Object.keys(node).forEach((key) => walk(node[key]));
+  })(payload);
+  return cards;
+}
+
+// Answers a query for days with a figure for each day it was asked about,
+// most recent last, and one for hours with a figure for each hour.
+function hubJoin(queries, options = {}) {
+  return (body, xhr) => {
+    const parsed = JSON.parse(body);
+    queries.push({ body: parsed, headers: xhr._headers });
+    const results = parsed.nodes.map((node) => {
+      const query = node.value.query;
+      const dimension = query.dimensions[0] && query.dimensions[0].type;
+      if (options.refuse && options.refuse(node, query)) return { key: node.key, value: {} };
+      if (dimension === 'DAY') {
+        const range = query.timeRange.dateIdRange;
+        const ids = [];
+        for (let ms = pacificDayStart(-400); ms < pacificDayStart(1); ms += DAY) {
+          const id = pacificDateId(ms);
+          if (id >= range.inclusiveStart && id < range.exclusiveEnd) ids.push(id);
+        }
+        const perDay = options.perDay || (() => 100);
+        return {
+          key: node.key,
+          value: {
+            resultTable: {
+              dimensionColumns: [{ dimension: { type: 'DAY' }, dateIds: { values: ids } }],
+              metricColumns: [{ metric: { type: 'ENGAGED_VIEWS' }, counts: { values: ids.map((id, index) => perDay(id, index, ids.length, node.key)) } }]
+            }
+          }
+        };
+      }
+      if (dimension === 'HOUR') {
+        const start = Number(query.timeRange.unixTimeRange.inclusiveStart) * 1000;
+        const end = Number(query.timeRange.unixTimeRange.exclusiveEnd) * 1000;
+        const stamps = [];
+        for (let ms = start; ms < end; ms += HOUR) stamps.push(String(ms));
+        const perHour = options.perHour || (() => 1000);
+        return {
+          key: node.key,
+          value: {
+            resultTable: {
+              dimensionColumns: [{ dimension: { type: 'HOUR' }, timestamps: { values: stamps } }],
+              metricColumns: [{ metric: { type: 'ENGAGED_VIEWS' }, counts: { values: stamps.map((stamp, index) => perHour(Number(stamp), index, stamps.length)) } }]
+            }
+          }
+        };
+      }
+      if (dimension === 'VIDEO') {
+        const restrict = query.restricts.find((each) => each.dimension.type === 'VIDEO');
+        const ids = restrict ? restrict.inValues : [];
+        const perVideo = options.perVideo || {};
+        return {
+          key: node.key,
+          value: {
+            resultTable: {
+              dimensionColumns: [{ dimension: { type: 'VIDEO' }, strings: { values: ids } }],
+              metricColumns: [{ metric: { type: 'ENGAGED_VIEWS' }, counts: { values: ids.map((id) => (perVideo[id] === undefined ? 5 : perVideo[id])) } }]
+            }
+          }
+        };
+      }
+      return { key: node.key, value: {} };
+    });
+    return { status: 200, text: JSON.stringify({ results }) };
+  };
+}
+
+function hubQuery(queries, predicate) {
+  for (const sent of queries) {
+    for (const node of sent.body.nodes) if (predicate(node.value.query, node)) return node.value.query;
+  }
+  return null;
+}
+
+test('insights: the key metric card is rebuilt from engaged views', async () => {
+  const queries = [];
+  // The week being shown, a day at a time, and a steady hundred before it.
+  const week = [500, 600, 1500, 1200, 400, 300, 200];
+  const perDay = (id, index, count, key) => (/series$/.test(key) ? week[index] : 100);
+  const env = hubEnvironment(hubPage([hubMetricCard()]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'];
+
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), week, 'the line is drawn from the engaged days');
+
+  const metric = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+  assert.strictEqual(metric.value.content, '4.7K', 'the figure is their sum, shortened as Studio shortens it');
+
+  assert.deepStrictEqual(chart.primaryMeasureAxis.ticks.map((tick) => tick.value), [0, 500, 1000, 1500], 'the axis is spaced to the new tallest point');
+  assert.deepStrictEqual(chart.primaryMeasureAxis.ticks.map((tick) => tick.label), ['0', '500', '1.0K', '1.5K']);
+
+  assert.strictEqual(chart.dataHovercards[2].hovercard.hoverCardViewModel.metric.simpleMetricViewModel.value.content, '1,500', 'a hover card keeps the full figure it was written with');
+  assert.strictEqual(chart.dataHovercards[2].accessibilityLabel, 'Day 2, Engaged views: 1,500');
+
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Engaged views');
+  assert.strictEqual(chart.series[0].label, 'Engaged views');
+  assert.strictEqual(chart.accessibilityLabel, 'Engaged views');
+
+  const series = hubQuery(queries, (query, node) => /series$/.test(node.key));
+  assert.strictEqual(series.metrics[0].type, 'ENGAGED_VIEWS');
+  assert.strictEqual(series.timeRange.dateIdRange.inclusiveStart, pacificDateId(pacificDayStart(-7)), 'asked from the first day the chart draws');
+  assert.strictEqual(series.timeRange.dateIdRange.exclusiveEnd, pacificDateId(pacificDayStart(0)), 'to the day after the last');
+  assert.deepStrictEqual(series.restricts, [{ dimension: { type: 'USER' }, inValues: [CHANNEL] }]);
+});
+
+test('insights: the query rides on the sign-in and context of the page request', async () => {
+  const queries = [];
+  const env = hubEnvironment(hubPage([hubMetricCard()]), { 'yta_web/join': hubJoin(queries) });
+  await hubFetch(env, { client: { clientName: 62, hl: 'en' }, user: { onBehalfOfUser: 'someone' } });
+
+  assert.strictEqual(queries.length, 1, 'one request for the whole page');
+  assert.deepStrictEqual(queries[0].body.context, { client: { clientName: 62, hl: 'en' }, user: { onBehalfOfUser: 'someone' } }, 'the context is read out of the compressed body');
+  assert.strictEqual(queries[0].headers.authorization, 'SAPISIDHASH test');
+  assert.strictEqual(queries[0].headers['content-type'], 'application/json');
+  assert.ok(!('content-encoding' in queries[0].headers), 'the query is not sent as though it were compressed');
+  assert.strictEqual(queries[0].body.trackingLabel, 'realview');
+  assert.ok(env.fetched[0] instanceof Request, "Studio's own request went out as it was written");
+});
+
+test('insights: the mark beside the figure is judged again from engaged history', async () => {
+  const queries = [];
+  // Seven hundred a week before, and three hundred this week: below the usual.
+  const perDay = (id, index, count, key) => (/series$/.test(key) ? 300 / 7 : 100);
+  const env = hubEnvironment(hubPage([hubMetricCard()]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'];
+  const metric = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+
+  assert.strictEqual(metric.icon.sources[0].customImageSource.youtubeIconSource.clientResource.icon, 'YTICON_FILL_ARROW_DOWN_CIRCLE_S24');
+  assert.ok(!metric.iconTooltip, 'the sentence written for the raw figure is gone');
+  assert.ok(hubQuery(queries, (query, node) => /typical$/.test(node.key)), 'the history was asked for');
+});
+
+test('insights: a figure Studio did not judge is left unjudged', async () => {
+  const queries = [];
+  const env = hubEnvironment(hubPage([hubMetricCard({ icon: false })]), { 'yta_web/join': hubJoin(queries) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'];
+  const metric = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+
+  assert.ok(!metric.icon);
+  assert.ok(!hubQuery(queries, (query, node) => /typical$/.test(node.key)), 'and no history is fetched for it');
+});
+
+test('insights: the 48-hour card and the list beside it share its hours', async () => {
+  const queries = [];
+  const perHour = (stamp, index) => (index === 47 ? 40 : 1000);
+  const env = hubEnvironment(hubRefresh([hubRealtimeCard(), hubWatchedNowCard()]), {
+    'yta_web/join': hubJoin(queries, { perHour, perVideo: { [VIDEO_A]: 9100, [VIDEO_B]: 31300 } })
+  });
+  const { payload } = await hubFetch(env);
+  const cards = hubCardsOf(payload);
+
+  const realtime = cards['FEanalytics_hub_channel_overview.realtime_views.updating_live'];
+  const chart = realtime.bodyContent.linearLayoutViewModel.items[1].barChartViewModel;
+  const metric = realtime.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+  assert.strictEqual(chart.series[0].dataPoints[0].measure, 1000);
+  assert.strictEqual(chart.series[0].dataPoints[47].measure, 40);
+  assert.strictEqual(metric.value.content, '47,040', 'a figure written in full stays in full');
+  assert.deepStrictEqual(chart.primaryMeasureAxis.ticks.map((tick) => tick.label), ['0', '500', '1,000']);
+  assert.strictEqual(chart.dataHovercards[47].accessibilityLabel, 'An hour, 40');
+  assert.strictEqual(realtime.topContent.sectionHeaderViewModel.headline.content, '48 hour engaged views');
+
+  const hours = hubQuery(queries, (query) => query.dimensions[0].type === 'HOUR');
+  const videos = hubQuery(queries, (query) => query.dimensions[0].type === 'VIDEO');
+  assert.strictEqual(Number(hours.timeRange.unixTimeRange.inclusiveStart) * 1000, hubHourStart(47));
+  assert.strictEqual(Number(hours.timeRange.unixTimeRange.exclusiveEnd) * 1000, hubHourStart(-1));
+  assert.deepStrictEqual(videos.timeRange, hours.timeRange, 'the list is counted over the hours the chart draws');
+
+  const list = cards['analytics_hub.FEanalytics_hub_channel_overview.realtime_top_content.updating_live'];
+  const rows = list.bodyContent.linearLayoutViewModel.items.map((row) => row.listItemViewModel);
+  assert.deepStrictEqual(rows.map((row) => row.trailingLabel.content), ['31.3K', '9.1K']);
+  assert.deepStrictEqual(rows.map((row) => row.title.content), ['Second', 'First'], 'and put in the order the engaged figures give');
+  assert.deepStrictEqual(rows.map((row) => row.hasDividerBelow), [true, undefined], 'the rule between rows stays where it was');
+});
+
+test('insights: top content is counted over the period the card names', async () => {
+  const queries = [];
+  const env = hubEnvironment(hubPage([hubTopContentCard()]), {
+    'yta_web/join': hubJoin(queries, { perVideo: { [VIDEO_A]: 512345, [VIDEO_B]: 640000, [VIDEO_C]: 999 } })
+  });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.top_content'];
+  const rows = card.bodyContent.linearLayoutViewModel.items.map((row) => row.listItemViewModel);
+
+  assert.deepStrictEqual(rows.map((row) => row.trailingLabel.content), ['640.0K', '512.3K', '999']);
+  assert.deepStrictEqual(rows.map((row) => row.trailingLabel.styleRuns[0].length), [6, 6, 3], 'the styled run ends where the new figure ends');
+  assert.strictEqual(rows[1].title.content, 'Views on the news', "a video's own title is never reworded");
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.sublabel.content, '‎⁨Engaged views⁩ • ⁨Last 7 days⁩');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.sublabel.styleRuns[0].length, card.topContent.sectionHeaderViewModel.sublabel.content.length);
+
+  const videos = hubQuery(queries, (query) => query.dimensions[0].type === 'VIDEO');
+  assert.strictEqual(videos.timeRange.dateIdRange.exclusiveEnd - 0, pacificDateId(pacificDayStart(0)));
+  assert.strictEqual(videos.timeRange.dateIdRange.inclusiveStart, pacificDateId(pacificDayStart(-7)), 'seven days, ending yesterday');
+  assert.deepStrictEqual(videos.restricts[1].inValues, [VIDEO_A, VIDEO_B, VIDEO_C]);
+});
+
+test("insights: the latest video's views are counted from the hour it was published", async () => {
+  const queries = [];
+  const published = Date.now() - 5 * DAY - HOUR;
+  const env = hubEnvironment(hubPage([hubMetricCard(), hubSnapshotCard()]), {
+    'yta_web/join': hubJoin(queries, { perVideo: { [VIDEO_A]: 61234 } }),
+    'creator/list_creator_videos': JSON.stringify({ videos: [{ videoId: VIDEO_A, title: 'The newest video', timePublishedSeconds: String(Math.floor(published / 1000)) }] })
+  });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.latest_video_snapshot'];
+  const rows = card.bodyContent.linearLayoutViewModel.items.map((row) => row.listItemViewModel);
+
+  assert.strictEqual(rows[1].trailingLabel.content, '61.2K');
+  assert.strictEqual(rows[1].title.content, 'Engaged views');
+  assert.strictEqual(rows[0].title.content, 'The newest video');
+  assert.strictEqual(rows[2].trailingLabel.content, '5%', 'the rows that are not views are left alone');
+  assert.strictEqual(rows[3].trailingLabel.content, '6:00');
+
+  const video = hubQuery(queries, (query) => query.dimensions[0].type === 'VIDEO');
+  assert.strictEqual(Number(video.timeRange.unixTimeRange.inclusiveStart) * 1000, Math.floor(published / HOUR) * HOUR);
+  assert.deepStrictEqual(video.restricts[1].inValues, [VIDEO_A]);
+});
+
+test('insights: a latest video that cannot be dated keeps its raw figure and its wording', async () => {
+  const queries = [];
+  const env = hubEnvironment(hubPage([hubMetricCard(), hubSnapshotCard()]), {
+    'yta_web/join': hubJoin(queries),
+    'creator/list_creator_videos': JSON.stringify({ videos: [] })
+  });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.latest_video_snapshot'];
+  const rows = card.bodyContent.linearLayoutViewModel.items.map((row) => row.listItemViewModel);
+  assert.strictEqual(rows[1].trailingLabel.content, '90.9K');
+  assert.strictEqual(rows[1].title.content, 'Views');
+});
+
+test("insights: a video's chart since it was published is a running total ending at the figure shown", async () => {
+  const queries = [];
+  const published = pacificDayStart(-30) + 5 * HOUR;
+  const raw = [];
+  for (let i = 0; i <= 30; i++) raw.push(i * 100);
+  const card = hubMetricCard({
+    raw, headline: '3.0K', icon: false, period: 'since_publish', id: 'analytics_hub.VideoOverviewKeyMetricViews',
+    entity: { entity_type: 'VIDEO', entity_id: VIDEO_A, videoId: VIDEO_A }
+  });
+  const chart = card.cardViewModel.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  chart.series[0].dataPoints.forEach((point, index) => { point.domain = index === 30 ? Date.now() : published + index * DAY; });
+  chart.dataHovercards.forEach((hover, index) => { hover.domainValue = chart.series[0].dataPoints[index].domain; });
+  chart.rangeSeries = [{ dataPoints: [] }];
+
+  const env = hubEnvironment(hubPage([card]), { 'yta_web/join': hubJoin(queries, { perDay: () => 10, perHour: () => 1 }) });
+  const { payload } = await hubFetch(env);
+  const converted = hubCardsOf(payload)['analytics_hub.VideoOverviewKeyMetricViews'];
+  const line = converted.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  const measures = line.series[0].dataPoints.map((point) => point.measure);
+  const metric = converted.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+
+  for (let i = 1; i < measures.length; i++) assert.ok(measures[i] >= measures[i - 1], 'the line never falls');
+  const hoursToday = Math.ceil((Date.now() - pacificDayStart(0)) / HOUR);
+  assert.strictEqual(measures[measures.length - 1], 30 * 10 + hoursToday, 'thirty finished days and the hours of today');
+  assert.strictEqual(metric.value.content, String(30 * 10 + hoursToday), 'and the figure above is where the line ends');
+  assert.ok(!line.rangeSeries, 'the band drawn from raw views is dropped');
+
+  const days = hubQuery(queries, (query) => query.dimensions[0].type === 'DAY');
+  assert.deepStrictEqual(days.restricts[days.restricts.length - 1], { dimension: { type: 'VIDEO' }, inValues: [VIDEO_A] }, 'asked about the video, not the channel');
+});
+
+test('insights: a card whose query fails is left exactly as Studio sent it', async () => {
+  const queries = [];
+  const refuse = (node, query) => query.dimensions[0].type === 'VIDEO';
+  const env = hubEnvironment(hubPage([hubMetricCard(), hubTopContentCard()]), { 'yta_web/join': hubJoin(queries, { refuse }) });
+  const { payload } = await hubFetch(env);
+  const cards = hubCardsOf(payload);
+
+  const list = cards['analytics_hub.FEanalytics_hub_channel_overview.top_content'];
+  assert.strictEqual(list.bodyContent.linearLayoutViewModel.items[0].listItemViewModel.trailingLabel.content, '837.0K');
+  assert.ok(/⁨Views⁩/.test(list.topContent.sectionHeaderViewModel.sublabel.content), 'a raw figure is never captioned as an engaged one');
+  assert.strictEqual(cards['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'].topContent.sectionHeaderViewModel.headline.content, 'Engaged views', 'while the card that was answered is converted');
+});
+
+test('insights: a chart whose figure cannot be found is left whole, not half converted', async () => {
+  const queries = [];
+  const page = hubMetricCard();
+  // The figure written some other way than the overview writes it.
+  const holder = page.cardViewModel.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items;
+  holder[0] = { trendMetricViewModel: { value: { content: '4.0M' }, delta: { content: '1.1M' } } };
+  const sent = JSON.stringify(hubPage([page]));
+  const env = hubEnvironment(sent, { 'yta_web/join': hubJoin(queries) });
+  const { response, payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'];
+
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views', 'a raw figure is never captioned as an engaged one');
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), [900, 1200, 3000, 2100, 800, 700, 600], 'and the line still agrees with it');
+  assert.strictEqual(queries.length, 0, 'nothing is asked for a card that cannot be rebuilt');
+  assert.ok(response, 'and the page still gets its response');
+});
+
+test('insights: a Content tab card is rebuilt, figure and line, for its own kind of content', async () => {
+  const queries = [];
+  const week = [500, 600, 1500, 1200, 400, 300, 200];
+  const perDay = (id, index, count, key) => (/series$/.test(key) ? week[index] : 100);
+  const env = hubEnvironment(hubPage([hubContentCard('VIDEO_ON_DEMAND')]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.video_views'];
+
+  const metric = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel;
+  assert.strictEqual(metric.value.content, '4.7K', 'the figure is replaced although it is not written large');
+  assert.strictEqual(metric.valueSize, 'SIMPLE_METRIC_VALUE_SIZE_MEDIUM');
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), week, 'and agrees with the line under it');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Engaged views');
+
+  const asked = [];
+  queries.forEach((sent) => sent.body.nodes.forEach((node) => asked.push(node.value.query)));
+  assert.ok(asked.length >= 2, 'the days and the history behind the mark are both asked for');
+  asked.forEach((query) => {
+    const kind = query.restricts.find((each) => each.dimension.type === 'CREATOR_CONTENT_TYPE');
+    assert.deepStrictEqual(kind && kind.inValues, ['VIDEO_ON_DEMAND'], 'every query is narrowed to the kind of content the card shows');
+    assert.strictEqual(query.metrics[0].type, 'ENGAGED_VIEWS');
+  });
+});
+
+test('insights: a card narrowed in a way that cannot be asked for is left raw', async () => {
+  const queries = [];
+  const page = hubContentCard('VIDEO_ON_DEMAND', { params: { ur_dimensions: 'VIDEO_PUBLISH_DATE', ur_values: '', ur_inclusive_starts: '20260908', ur_exclusive_ends: '20261207' } });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.video_views'];
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views', "the whole channel's figures are never written into it");
+  assert.strictEqual(queries.length, 0);
+});
+
+test('insights: a small tile is rebuilt and renamed where its name is written', async () => {
+  const queries = [];
+  const week = [500, 600, 1500, 1200, 400, 300, 200];
+  const perDay = (id, index, count, key) => (/series$/.test(key) ? week[index] : 100);
+  const env = hubEnvironment(hubPage([hubTile()]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.video_reach_views'];
+  const left = card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items;
+  assert.strictEqual(left[1].simpleMetricViewModel.value.content, '4.7K');
+  assert.strictEqual(left[0].basicContentViewModel.paragraphs[0].headline.content, 'Engaged views');
+  assert.deepStrictEqual(card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints.map((point) => point.measure), week);
+});
+
+// What each kind of content really counted, raw and engaged, a day at a time.
+const HUB_SPLIT_RAW = {
+  VIDEO_ON_DEMAND: [300, 100, 200, 100, 100, 100, 100],
+  SHORTS: [900, 1200, 3000, 2100, 800, 700, 600],
+  LIVE_STREAM: [0, 0, 0, 0, 0, 0, 0]
+};
+const HUB_SPLIT_ENGAGED = {
+  VIDEO_ON_DEMAND: [150, 50, 100, 50, 50, 50, 50],
+  SHORTS: [90, 120, 300, 210, 80, 70, 60],
+  LIVE_STREAM: [0, 0, 0, 0, 0, 0, 0]
+};
+
+function hubSplitDays(id, index, count, key) {
+  const match = key.match(/_(VIDEO_ON_DEMAND|SHORTS|LIVE_STREAM)_(raw|engaged)$/);
+  if (!match) return 7;
+  return (match[2] === 'raw' ? HUB_SPLIT_RAW : HUB_SPLIT_ENGAGED)[match[1]][index];
+}
+
+test('insights: a chart by kind of content gives each line the engaged views of its own kind', async () => {
+  const queries = [];
+  // Named in words alone, and not in the order the kinds are asked for.
+  const page = hubSplitCard({ Shorts: HUB_SPLIT_RAW.SHORTS, Videos: HUB_SPLIT_RAW.VIDEO_ON_DEMAND, Live: HUB_SPLIT_RAW.LIVE_STREAM });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries, { perDay: hubSplitDays }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.views_by_content_type'];
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+
+  const drawn = {};
+  chart.series.forEach((series) => { drawn[series.label] = series.dataPoints.map((point) => point.measure); });
+  assert.deepStrictEqual(drawn, { Shorts: HUB_SPLIT_ENGAGED.SHORTS, Videos: HUB_SPLIT_ENGAGED.VIDEO_ON_DEMAND, Live: HUB_SPLIT_ENGAGED.LIVE_STREAM });
+
+  const totals = {};
+  card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items.forEach((item) => {
+    totals[item.simpleMetricViewModel.subtitle.content] = item.simpleMetricViewModel.value.content;
+  });
+  assert.deepStrictEqual(totals, { Shorts: '930', Videos: '500', Live: '0' }, 'the total beside each name is the sum of its own line');
+
+  const hover = chart.dataHovercards[2];
+  const rows = hover.hovercard.hoverCardViewModel.items.map((item) => item.listItemViewModel.title.content + ' ' + item.listItemViewModel.trailingLabel.content);
+  assert.deepStrictEqual(rows, ['Shorts 300', 'Videos 100', 'Live 0']);
+  assert.strictEqual(hover.accessibilityLabel, 'Day 2, Shorts: 300, Videos: 100, Live: 0');
+
+  assert.deepStrictEqual(chart.primaryMeasureAxis.ticks.map((tick) => tick.value), [0, 150, 300], 'the axis is spaced to the tallest line');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Engaged views');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.sublabel.content, 'Last 7 days');
+
+  const raw = hubQuery(queries, (query) => query.metrics[0].type === 'EXTERNAL_VIEWS');
+  assert.ok(raw, 'the raw views of each kind are asked for, to tell the lines apart');
+});
+
+test('insights: a chart by kind of content whose lines cannot be told apart is left raw', async () => {
+  const queries = [];
+  // A line that matches none of the kinds the figures can be asked for.
+  const page = hubSplitCard({ Videos: HUB_SPLIT_RAW.VIDEO_ON_DEMAND, Podcasts: [40, 40, 40, 40, 40, 40, 40], Live: HUB_SPLIT_RAW.LIVE_STREAM });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries, { perDay: hubSplitDays }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.views_by_content_type'];
+  const chart = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel;
+  assert.deepStrictEqual(chart.series[0].dataPoints.map((point) => point.measure), HUB_SPLIT_RAW.VIDEO_ON_DEMAND, 'not even the line that could be placed is touched');
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views');
+  assert.strictEqual(card.bodyContent.linearLayoutViewModel.items[0].linearLayoutViewModel.items[0].simpleMetricViewModel.value.content, '1,000');
+});
+
+test('insights: a chart that is not drawn a day at a time is left raw', async () => {
+  const queries = [];
+  const page = hubMetricCard();
+  const points = page.cardViewModel.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints;
+  // A point a week.
+  points.forEach((point, index) => { point.domain = pacificDayStart(-70 + index * 7); });
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.key_metric_views'];
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Views');
+  assert.strictEqual(queries.length, 0, "a day's figure is never drawn as a week's");
+});
+
+test('insights: a day with nothing counted stays empty rather than becoming a nought', async () => {
+  const queries = [];
+  const page = hubContentCard('VIDEO_ON_DEMAND', { icon: false });
+  const points = page.cardViewModel.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints;
+  delete points[0].measure;
+  const perDay = (id, index) => (index === 0 ? 0 : 50);
+  const env = hubEnvironment(hubPage([page]), { 'yta_web/join': hubJoin(queries, { perDay }) });
+  const { payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_content.video_views'];
+  const drawn = card.bodyContent.linearLayoutViewModel.items[1].lineChartViewModel.series[0].dataPoints;
+  assert.strictEqual(drawn[0].measure, undefined);
+  assert.deepStrictEqual(drawn.slice(1).map((point) => point.measure), [50, 50, 50, 50, 50, 50]);
+  assert.strictEqual(card.topContent.sectionHeaderViewModel.headline.content, 'Engaged views');
+});
+
+test('insights: a breakdown named only in words is left raw and says so', async () => {
+  const queries = [];
+  const env = hubEnvironment(hubPage([hubTrafficCard()]), { 'yta_web/join': hubJoin(queries) });
+  const { response, payload } = await hubFetch(env);
+  const card = hubCardsOf(payload)['analytics_hub.FEanalytics_hub_channel_overview.how_viewers_find_videos'];
+  assert.ok(/⁨Views⁩/.test(card.topContent.sectionHeaderViewModel.sublabel.content));
+  assert.strictEqual(queries.length, 0, 'nothing is asked for a card that cannot be rebuilt');
+  assert.ok(response, 'and the page still gets its response');
+});
+
+test('insights: when every query fails the page gets the very response Studio sent', async () => {
+  const body = JSON.stringify(hubPage([hubMetricCard()]));
+  const env = hubEnvironment(body, { 'yta_web/join': () => ({ status: 500, text: '' }) });
+  const request = new Request(BROWSE_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ context: { client: {} } }) });
+  const response = await env.window.fetch(request);
+  assert.strictEqual(await response.text(), body);
+  assert.strictEqual(response.status, 200);
+  assert.strictEqual(env.fetched.length, 1, "Studio's request was made once");
+});
+
+test('insights: a browse response that is not an Insights page is handed straight back', async () => {
+  const queries = [];
+  const body = '{"contents":{"sectionListRenderer":{"contents":[]}}}';
+  const env = hubEnvironment(body, { 'yta_web/join': hubJoin(queries) });
+  const request = new Request(BROWSE_URL, { method: 'POST', body: '{"context":{}}' });
+  const response = await env.window.fetch(request);
+  assert.strictEqual(await response.text(), body);
+  assert.strictEqual(queries.length, 0);
+});
+
+test('insights: fetch to any other address is passed through untouched', async () => {
+  const seen = [];
+  const reply = new Response('{}');
+  const env = createEnvironment({}, { fetch: (input, init) => { seen.push([input, init]); return Promise.resolve(reply); } });
+  const init = { method: 'POST', body: '{}' };
+  const response = await env.window.fetch('https://studio.youtube.com/youtubei/v1/log_event', init);
+  assert.strictEqual(response, reply, 'the same response object');
+  assert.strictEqual(seen[0][1], init, 'and the same arguments');
+});
+
+test('insights: with the extension off the page is left as Studio sent it', async () => {
+  const queries = [];
+  const body = JSON.stringify(hubPage([hubMetricCard()]));
+  const env = hubEnvironment(body, { 'yta_web/join': hubJoin(queries) }, { attributes: { 'data-realview-rewrite': 'off' } });
+  const { response } = await hubFetch(env);
+  assert.ok(response);
+  assert.strictEqual(queries.length, 0);
+});
+
+test('insights: an error response from Studio is relayed as it arrived', async () => {
+  const queries = [];
+  const env = hubEnvironment('{"error":{"code":500}}', { 'yta_web/join': hubJoin(queries) }, { status: 500 });
+  const request = new Request(BROWSE_URL, { method: 'POST', body: '{"context":{}}' });
+  const response = await env.window.fetch(request);
+  assert.strictEqual(response.status, 500);
+  assert.strictEqual(await response.text(), '{"error":{"code":500}}');
+  assert.strictEqual(queries.length, 0);
+});
+
+test('insights: a page with no fetch at all loads the extension without one', async () => {
+  const env = createEnvironment({});
+  assert.strictEqual(env.window.fetch, undefined);
+});
+
 test('an unrelated request is not touched', async () => {
   const env = createEnvironment({ 'creator/get_creator_channels': '{"channels":[]}' });
   const result = await request(env, 'https://studio.youtube.com/youtubei/v1/creator/get_creator_channels?alt=json', '{}');

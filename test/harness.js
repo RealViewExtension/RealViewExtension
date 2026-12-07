@@ -109,8 +109,14 @@ function createEnvironment(routes, options = {}) {
     set(value) { this._response = value; }
   });
 
+  // A page that also loads data with fetch hands one in, and reads back the
+  // one the interceptor leaves in its place.
+  const pageWindow = {};
+  if (options.fetch) pageWindow.fetch = options.fetch;
+  if (options.ytcfg) pageWindow.ytcfg = options.ytcfg;
+
   const sandbox = {
-    window: {},
+    window: pageWindow,
     document: { documentElement },
     location: { origin: 'https://studio.youtube.com', pathname: '/' },
     XMLHttpRequest: FakeXHR,
@@ -145,7 +151,7 @@ function createEnvironment(routes, options = {}) {
     timers.setTimeout || setTimeout, timers.clearTimeout || clearTimeout
   );
 
-  return { FakeXHR, sent, attributes, Event, ProgressEvent };
+  return { FakeXHR, sent, attributes, Event, ProgressEvent, window: pageWindow };
 }
 
 // Issues a request the way Studio would and resolves with what the page sees.
