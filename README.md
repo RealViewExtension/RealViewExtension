@@ -243,8 +243,9 @@ decimal off rather than rounding it, as Studio does.
 The cards refresh themselves through the same address, and so do the period buttons, so a
 refresh is converted exactly as the first load was.
 
-The other tabs of these pages are built from the same cards, with three differences that 1.8.6
-missed, which left the Content tab's card renamed and redrawn over a figure that was still raw:
+The other tabs of these pages are built from the same cards, with three differences. Missing
+the first of them is what once left the Content tab's card renamed and redrawn over a figure
+that was still raw:
 
 - **The figure is not always written large.** The Content tab writes it medium and the small
   tiles beside a tab's main card write it small, so it is found by where it stands - the first
