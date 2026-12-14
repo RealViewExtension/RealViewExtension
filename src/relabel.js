@@ -5,7 +5,10 @@
  * metric is enough and nothing here is needed. Two surfaces write the word
  * "Views" themselves: the channel dashboard and the Content tab's video list.
  * Those are relabelled here, and only on the page they belong to, and only
- * after the interceptor has confirmed it really replaced their numbers.
+ * after the interceptor has confirmed it really replaced their numbers. The
+ * Insights overview is the exception: its wording arrives in the same payload
+ * as its figures, so the interceptor corrects both together and this script
+ * leaves those cards alone.
  *
  * Chart colour is handled entirely by charts.css. Watching the whole tree for
  * attribute changes to repaint it in script would cost far more than the
@@ -41,10 +44,20 @@
     return false;
   }
 
+  // The Insights overview is drawn from cards the interceptor rewords itself,
+  // one card at a time and only where that card's figures were replaced. A
+  // verdict reached for some other screen says nothing about them, so their
+  // wording is never touched from here.
+  function insightsCard(element) {
+    if (element.tagName === 'YT-CARD-VIEW-MODEL') return true;
+    var name = typeof element.className === 'string' ? element.className : '';
+    return name.indexOf('ytCardViewModel') !== -1;
+  }
+
   function skip(node) {
     var parent = node.parentNode;
     while (parent && parent.nodeType === 1) {
-      if (SKIP_TAGS[parent.tagName] || parent.isContentEditable) return true;
+      if (SKIP_TAGS[parent.tagName] || parent.isContentEditable || insightsCard(parent)) return true;
       parent = parent.parentNode;
     }
     return false;

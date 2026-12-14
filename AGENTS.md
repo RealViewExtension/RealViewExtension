@@ -40,3 +40,7 @@ it is a feature. If you are unsure whether a change is a fix or a feature, ask r
 
    Check that the listing shows `manifest.json` at the new version before reporting the release
    as done.
+
+   The Linux host (`agent01`) has no `zip` or `unzip`. Build the same archive there with Python's
+   `zipfile` (walk `src/`, write each file under `RealView-extension/`), and read the listing and
+   the manifest version back from the archive the same way.

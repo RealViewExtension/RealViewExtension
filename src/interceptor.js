@@ -19,6 +19,9 @@
  *   creator/*_videos   always answers with raw views, so the response is held,
  *                      the engaged equivalent of each figure is fetched from
  *                      join, and the numbers are substituted.
+ *   browse             The Insights overview, requested with fetch and sent
+ *                      ready to draw: figures as text, charts as points. Each
+ *                      card is rebuilt whole from figures fetched from join.
  *
  * Nothing is ever relabelled unless its numbers really changed: if a query
  * fails or times out, the original response is passed through untouched.
@@ -192,7 +195,7 @@
     var restricts = options.restricts.slice();
     var query = {
       dimensions: options.dimensions || [],
-      metrics: [{ type: TARGET_METRIC }],
+      metrics: [{ type: options.metric || TARGET_METRIC }],
       restricts: restricts,
       orders: options.orders || [],
       timeRange: options.range.kind === 'hours'
@@ -2437,6 +2440,1045 @@
     return false;
   }
 
+  /* ------------------------------------------- the Insights overview pages */
+
+  // Studio's Insights overview - a channel's or a video's page at
+  // /analytics/hub_overview - is not built from the analytics endpoints at all.
+  // It arrives ready to draw from youtubei/v1/browse, requested with fetch: each
+  // card is a view model holding its figures as text already formatted, its
+  // chart as a list of points, and a hover card per point. Nothing in it names
+  // a metric to swap, so a card is recognised by what it is and rebuilt whole:
+  // the engaged figures are fetched from join exactly as for a screen, then the
+  // text, the points, the axis and the hover cards are all written again from
+  // them. The cards refresh themselves through the same address, so a refresh
+  // is converted the same way as the first load.
+  var BROWSE_PATH = '/youtubei/v1/browse';
+  // Every card on these pages carries an id holding this, and no other browse
+  // response does, so anything else is handed back without being parsed.
+  var HUB_MARKER = 'analytics_hub';
+  // The realtime cards give up on their own refresh after fifteen seconds, so
+  // a conversion that has not finished well inside that is abandoned.
+  var HUB_DEADLINE_MS = 12000;
+  var HUB_WALK_DEPTH = 80;
+  // The periods a card names in the link it opens, in days.
+  var HUB_PERIOD_DAYS = { week: 7, '4_weeks': 28, quarter: 90, year: 365 };
+  // The kinds of content a channel's views are split into, as the analytics
+  // backend names them.
+  var HUB_CONTENT_TYPES = ['VIDEO_ON_DEMAND', 'SHORTS', 'LIVE_STREAM'];
+  var HUB_REALTIME_HOURS = 48;
+
+  var HUB_ICONS = {
+    up: 'YTICON_FILL_ARROW_UP_CIRCLE_S24',
+    down: 'YTICON_FILL_ARROW_DOWN_CIRCLE_S24',
+    typical: 'YTICON_OUTLINE_CHECK_CIRCLE_S24'
+  };
+
+  function hubCards(payload) {
+    var cards = [];
+    (function walk(node, depth) {
+      if (depth > HUB_WALK_DEPTH || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        return;
+      }
+      if (node.cardViewModel && typeof node.cardViewModel === 'object') cards.push(node.cardViewModel);
+      var keys = Object.keys(node);
+      for (var k = 0; k < keys.length; k++) walk(node[keys[k]], depth + 1);
+    })(payload, 0);
+    return cards;
+  }
+
+  // Every object stored under one property name inside a card, in the order
+  // the card lists them. A chart repeats the card's own kinds of object once
+  // per point, in the cards it shows on hover, so a search for what the card
+  // itself says can be told to stay out of the charts.
+  function hubFind(root, name, outsideCharts) {
+    var found = [];
+    (function walk(node, depth) {
+      if (depth > HUB_WALK_DEPTH || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        return;
+      }
+      var keys = Object.keys(node);
+      for (var k = 0; k < keys.length; k++) {
+        var value = node[keys[k]];
+        if (keys[k] === name && value && typeof value === 'object' && !Array.isArray(value)) found.push(value);
+        if (outsideCharts && /ChartViewModel$/.test(keys[k])) continue;
+        walk(value, depth + 1);
+      }
+    })(root, 0);
+    return found;
+  }
+
+  // A card says what it shows in the link it opens when clicked: the entity,
+  // the metric and the period all travel there as plain names, in whatever
+  // language the page is written in.
+  function hubParams(card) {
+    var tap = card.rendererContext && card.rendererContext.commandContext && card.rendererContext.commandContext.onTap;
+    var command = tap && tap.innertubeCommand && tap.innertubeCommand.studioWebNavigationCommand;
+    if (!command || !Array.isArray(command.routeParams)) return null;
+    var params = {};
+    command.routeParams.forEach(function (pair) {
+      if (pair && typeof pair.key === 'string') params[pair.key] = pair.value;
+    });
+    return params;
+  }
+
+  function hubEntity(params) {
+    if (!params) return null;
+    if (params.entity_type === 'VIDEO') {
+      var videoId = params.entity_id || params.videoId;
+      return videoId ? { videoId: videoId } : null;
+    }
+    if (params.entity_type === 'CHANNEL' || params.entity_type === undefined) {
+      var channelId = params.entity_id || params.channelId;
+      return channelId ? { channelId: channelId } : null;
+    }
+    return null;
+  }
+
+  // A row naming a video links to that video's own page.
+  function hubItemVideoId(item) {
+    var tap = item.rendererContext && item.rendererContext.commandContext && item.rendererContext.commandContext.onTap;
+    var browse = tap && tap.innertubeCommand && tap.innertubeCommand.browseEndpoint;
+    var base = browse && browse.canonicalBaseUrl;
+    var match = typeof base === 'string' ? base.match(/^\/video\/([\w-]{11})\//) : null;
+    return match ? match[1] : null;
+  }
+
+  // The rows of a list card, with the array that holds them, so they can be
+  // put back in a different order.
+  function hubListRows(card) {
+    var holder = null;
+    (function walk(node, depth) {
+      if (holder || depth > HUB_WALK_DEPTH || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        if (node.some(function (entry) { return entry && entry.listItemViewModel; })) { holder = node; return; }
+        for (var i = 0; i < node.length; i++) walk(node[i], depth + 1);
+        return;
+      }
+      var keys = Object.keys(node);
+      for (var k = 0; k < keys.length; k++) walk(node[keys[k]], depth + 1);
+    })(card.bodyContent, 0);
+    if (!holder) return null;
+
+    var rows = [];
+    holder.forEach(function (entry, slot) {
+      if (entry && entry.listItemViewModel) rows.push({ slot: slot, item: entry.listItemViewModel });
+    });
+    return { holder: holder, rows: rows };
+  }
+
+  // Text arrives with the length of each styled run beside it, so a figure of
+  // a different length has to move the run's end along with it.
+  function hubSetText(holder, text) {
+    if (!holder || typeof holder.content !== 'string') return;
+    var before = holder.content.length;
+    holder.content = text;
+    var runs = holder.styleRuns;
+    if (Array.isArray(runs) && runs.length === 1 && runs[0] && runs[0].startIndex === 0 && runs[0].length === before) {
+      runs[0].length = text.length;
+    }
+  }
+
+  // Only ever applied to a label of a card whose figures were replaced, never
+  // to a video's title.
+  function hubRewordText(text) {
+    if (typeof text !== 'string' || /engaged\s+views/i.test(text)) return text;
+    return text.replace(/\b([Vv])iews\b/, function (word, first) {
+      return first === 'V' ? 'Engaged views' : 'engaged views';
+    });
+  }
+
+  function hubReword(holder) {
+    if (!holder || typeof holder.content !== 'string') return;
+    var next = hubRewordText(holder.content);
+    if (next !== holder.content) hubSetText(holder, next);
+  }
+
+  // Studio writes a figure either in full - "113,196" - or shortened to one
+  // decimal - "837.0K" - depending on where it stands, and the figure being
+  // replaced says which: digits and separators alone mean in full.
+  function hubStyle(text) {
+    return /^[\s\d.,'’  ٫٬]*$/.test(String(text)) ? 'full' : 'compact';
+  }
+
+  function hubFormat(value, style, locale) {
+    var number = Math.round(value);
+    // Studio cuts the decimal off rather than rounding it: 3,954 reads "3.9K".
+    var options = style === 'compact' && Math.abs(number) >= 1000
+      ? { notation: 'compact', minimumFractionDigits: 1, maximumFractionDigits: 1, roundingMode: 'trunc' }
+      : {};
+    try { return new Intl.NumberFormat(locale || undefined, options).format(number); }
+    catch (e) {
+      try { return new Intl.NumberFormat(undefined, options).format(number); }
+      catch (again) { return String(number); }
+    }
+  }
+
+  function hubLocale(ctx) {
+    var client = ctx && ctx.context && ctx.context.client;
+    if (client && typeof client.hl === 'string' && client.hl) return client.hl;
+    return document.documentElement.getAttribute('lang') || null;
+  }
+
+  // The charts count days in the analytics time zone and mark each one at its
+  // own midnight, so the mark itself says how far that zone stood from UTC on
+  // that day - which also carries it across a change of clocks.
+  function hubDayOffsetSecs(ms) {
+    var into = ((ms % DAY_MS) + DAY_MS) % DAY_MS;
+    return (into <= DAY_MS / 2 ? -into : DAY_MS - into) / 1000;
+  }
+
+  // A chart that does not start on a midnight says nothing about the zone, so
+  // it is asked for: analytics days are Pacific days.
+  function hubZoneOffsetSecs(ms) {
+    try {
+      var parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', timeZoneName: 'shortOffset' }).formatToParts(new Date(ms));
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].type !== 'timeZoneName') continue;
+        var match = parts[i].value.match(/([+-])(\d{1,2})(?::(\d{2}))?/);
+        if (match) return (match[1] === '-' ? -1 : 1) * (Number(match[2]) * 3600 + Number(match[3] || 0) * 60);
+      }
+    } catch (e) { /* fall through to the usual offset */ }
+    return -8 * 3600;
+  }
+
+  // The axis keeps as many marks as Studio drew and spaces them to hold the
+  // tallest point, each step rounded up to two figures as Studio's own are.
+  function hubNiceStep(raw) {
+    if (!(raw > 1)) return 1;
+    var unit = Math.max(1, Math.pow(10, Math.floor(Math.log10(raw)) - 1));
+    return Math.ceil(raw / unit - 1e-9) * unit;
+  }
+
+  function hubRescaleAxis(axis, tallest, locale) {
+    var ticks = axis && axis.ticks;
+    if (!Array.isArray(ticks) || ticks.length < 2) return;
+    var style = 'full';
+    ticks.forEach(function (tick) {
+      if (tick && typeof tick.label === 'string' && hubStyle(tick.label) === 'compact') style = 'compact';
+    });
+    var step = hubNiceStep(tallest / (ticks.length - 1));
+    ticks.forEach(function (tick, index) {
+      if (!tick) return;
+      tick.value = step * index;
+      tick.label = hubFormat(step * index, style, locale);
+    });
+  }
+
+  // Each point has a card shown on hover, holding the same figure as text and
+  // again in the description read out for it.
+  function hubRewriteHovercards(chart, valueAt, locale) {
+    if (!Array.isArray(chart.dataHovercards)) return;
+    chart.dataHovercards.forEach(function (entry) {
+      if (!entry) return;
+      var value = valueAt(entry.domainValue);
+      if (value === undefined) return;
+      var model = entry.hovercard && entry.hovercard.hoverCardViewModel;
+      var metric = model && model.metric && model.metric.simpleMetricViewModel;
+      var holder = metric && metric.value;
+      if (!holder || typeof holder.content !== 'string') return;
+
+      var before = holder.content;
+      var after = hubFormat(value, hubStyle(before), locale);
+      hubSetText(holder, after);
+      if (typeof entry.accessibilityLabel === 'string') {
+        var label = entry.accessibilityLabel;
+        if (before && label.slice(-before.length) === before) label = label.slice(0, label.length - before.length) + after;
+        entry.accessibilityLabel = hubRewordText(label);
+      }
+    });
+  }
+
+  // The figure a card states for its chart, as opposed to the ones inside the
+  // chart's hover cards. It is told by where it stands and not by its size:
+  // the overview writes it large, the Content tab medium, and the small tiles
+  // beside a tab's main card small.
+  function hubHeadlineMetric(card) {
+    var metrics = hubFind(card.bodyContent, 'simpleMetricViewModel', true);
+    for (var i = 0; i < metrics.length; i++) {
+      var value = metrics[i].value;
+      if (value && typeof value.content === 'string' && /\d/.test(value.content)) return metrics[i];
+    }
+    return null;
+  }
+
+  // A card can be narrowed to one kind of content - the Videos, Shorts and
+  // Live views of the Content tab are - and says so in the link it opens. The
+  // engaged figures have to be asked for with the same narrowing, or the card
+  // would be filled with the whole channel's. Gives nothing to add for a card
+  // that is not narrowed, and null for a narrowing this does not know how to
+  // ask for, in which case the card is left raw.
+  function hubFilterRestricts(params) {
+    if (!params || !params.ur_dimensions) return [];
+    if (params.ur_dimensions !== 'CREATOR_CONTENT_TYPE') return null;
+    if (params.ur_inclusive_starts || params.ur_exclusive_ends) return null;
+    var values = String(params.ur_values || '').split(',').map(function (value) {
+      return value.trim().replace(/^'(.*)'$/, '$1');
+    }).filter(Boolean);
+    if (!values.length) return null;
+    for (var i = 0; i < values.length; i++) if (!/^[A-Z_]+$/.test(values[i])) return null;
+    return [{ dimension: { type: 'CREATOR_CONTENT_TYPE' }, inValues: values }];
+  }
+
+  function hubHeader(card) {
+    return (card.topContent && card.topContent.sectionHeaderViewModel) || null;
+  }
+
+  // A point with nothing counted on it arrives with no figure at all rather
+  // than a nought, as the days before a channel's first view do.
+  function hubSeriesPoints(series) {
+    var points = series && series.dataPoints;
+    if (!Array.isArray(points) || !points.length) return null;
+    for (var i = 0; i < points.length; i++) {
+      if (!points[i] || typeof points[i].domain !== 'number') return null;
+      if (points[i].measure !== undefined && typeof points[i].measure !== 'number') return null;
+    }
+    return points;
+  }
+
+  function hubPoints(chart) {
+    if (!chart || !Array.isArray(chart.series) || chart.series.length !== 1) return null;
+    return hubSeriesPoints(chart.series[0]);
+  }
+
+  function hubSetMeasure(point, value) {
+    if (point.measure === undefined && !value) return;
+    point.measure = value;
+  }
+
+  // The days a chart with a point a day covers, each point on its own
+  // midnight, or null for a chart drawn any other way - by the week, say -
+  // whose points a day's figure would not fill.
+  function hubDailyRange(points) {
+    var dateIds = points.map(function (point) { return toDateId(point.domain, hubDayOffsetSecs(point.domain)); });
+    for (var d = 1; d < dateIds.length; d++) {
+      if (dateIds[d] <= dateIds[d - 1]) return null;
+      var step = points[d].domain - points[d - 1].domain;
+      if (step < DAY_MS - HOUR_MS || step > DAY_MS + HOUR_MS) return null;
+    }
+    var first = points[0].domain;
+    var last = points[points.length - 1].domain;
+    return {
+      dateIds: dateIds,
+      range: {
+        kind: 'days',
+        startMs: first,
+        endMs: last + DAY_MS,
+        inclusiveStart: dateIds[0],
+        exclusiveEnd: toDateId(last + DAY_MS, hubDayOffsetSecs(last))
+      }
+    };
+  }
+
+  // Which kind of content each line of a by-content-type chart stands for.
+  // The lines carry only a translated name, so each is placed by the figures
+  // it draws: the raw views of every kind are asked for alongside the engaged
+  // ones, and a line belongs to the kind whose raw days it matches. Gives the
+  // kind for each line in turn, or null where a line matches none or could be
+  // either of two, and the card is then left raw.
+  function hubMatchSeries(drawn, rawByType) {
+    var types = Object.keys(rawByType);
+    if (drawn.length > types.length) return null;
+    function total(values) { return values.reduce(function (a, b) { return a + b; }, 0); }
+    function apart(a, b) {
+      var sum = 0;
+      for (var i = 0; i < a.length; i++) sum += Math.abs(a[i] - (b[i] || 0));
+      return sum;
+    }
+    var pairs = [];
+    drawn.forEach(function (values, index) {
+      // A day still being counted can move a little between Studio's answer
+      // and this one.
+      var allowed = Math.max(1, total(values) * 0.02);
+      types.forEach(function (type) {
+        pairs.push({ index: index, type: type, apart: apart(values, rawByType[type]), allowed: allowed, total: total(values) });
+      });
+    });
+    pairs.sort(function (a, b) { return a.apart - b.apart; });
+
+    var matched = [];
+    var taken = {};
+    var placed = 0;
+    for (var p = 0; p < pairs.length; p++) {
+      var pair = pairs[p];
+      if (matched[pair.index] !== undefined) {
+        // A second kind this close to a line that drew something leaves no
+        // telling which of the two it is.
+        if (pair.total > 0 && pair.apart <= pair.allowed) return null;
+        continue;
+      }
+      if (taken[pair.type] || pair.apart > pair.allowed) continue;
+      matched[pair.index] = pair.type;
+      taken[pair.type] = true;
+      placed++;
+    }
+    return placed === drawn.length ? matched : null;
+  }
+
+  // What a card is, judged by its shape and by the metric its link names.
+  // Anything this cannot place is left exactly as Studio sent it.
+  function hubKind(card, params) {
+    var id = String(card.accessibilityId || '');
+    var line = hubFind(card.bodyContent, 'lineChartViewModel')[0];
+    var bar = hubFind(card.bodyContent, 'barChartViewModel')[0];
+    if (line && params && params.metric === SOURCE_METRIC) {
+      if (Array.isArray(line.series) && line.series.length > 1) {
+        // Several lines are the same views split some way, and only a split
+        // by kind of content can be asked for again.
+        return params.dimension === 'CREATOR_CONTENT_TYPE' ? { kind: 'split', chart: line } : null;
+      }
+      return { kind: 'metric', chart: line };
+    }
+    if (bar && /realtime_views/.test(id)) return { kind: 'realtime', chart: bar };
+    if (line || bar) return null;
+    if (/realtime_top_content/.test(id)) return { kind: 'realtimeList' };
+    if (/latest_video_snapshot/.test(id)) return { kind: 'snapshot' };
+    if (params && params.metric === SOURCE_METRIC && params.dimension === 'VIDEO') return { kind: 'topList' };
+    return null;
+  }
+
+  function hubEntityKey(entity) {
+    return entity.videoId ? 'v:' + entity.videoId : 'c:' + entity.channelId;
+  }
+
+  function planHub(payload, ctx) {
+    var cards = hubCards(payload);
+    var nodes = [];
+    var plans = [];
+    var described = [];
+    var pageEntity = null;
+    var realtimeWindow = null;
+    var periodRanges = {};
+    var dated = [];
+    var now = Date.now();
+
+    cards.forEach(function (card) {
+      var params = hubParams(card);
+      var entity = hubEntity(params);
+      if (entity && !pageEntity) pageEntity = entity;
+      described.push({ card: card, params: params, entity: entity, shape: hubKind(card, params) });
+    });
+
+    function query(key, options) {
+      nodes.push({ key: key, value: { query: buildQuery(options) } });
+      return key;
+    }
+
+    // The charts go first: the lists beside them cover the window a chart
+    // states outright, which is better than working it out from a name.
+    described.forEach(function (entry, index) {
+      var shape = entry.shape;
+      if (!shape || !shape.chart || !entry.entity) return;
+      var restricts = entityRestricts(entry.entity);
+      var narrowed = hubFilterRestricts(entry.params);
+      if (!restricts) return;
+      if (!narrowed) { log('insights: left raw, a card narrowed in a way this cannot ask for: ' + String(entry.card.accessibilityId || '?')); return; }
+      restricts = restricts.concat(narrowed);
+      var prefix = 'rv_hub_' + index + '_';
+      var keys = {};
+
+      if (shape.kind === 'split') {
+        // A line for each kind of content, with its total written beside the
+        // name it shares with the line.
+        var lines = shape.chart.series.map(hubSeriesPoints);
+        var legend = hubFind(entry.card.bodyContent, 'simpleMetricViewModel', true);
+        var figures = [];
+        var whole = !narrowed.length && lines.length <= HUB_CONTENT_TYPES.length && lines.every(function (line, at) {
+          if (!line || line.length !== lines[0].length) return false;
+          for (var i = 0; i < line.length; i++) if (line[i].domain !== lines[0][i].domain) return false;
+          var label = shape.chart.series[at].label;
+          var found = legend.filter(function (metric) {
+            return typeof label === 'string' && metric.subtitle && metric.subtitle.content === label && metric.value && typeof metric.value.content === 'string';
+          });
+          if (found.length !== 1) return false;
+          figures.push(found[0]);
+          return true;
+        });
+        var days = whole ? hubDailyRange(lines[0]) : null;
+        if (!days) { log('insights: left raw, a chart by kind of content drawn in a way this does not know: ' + String(entry.card.accessibilityId || '?')); return; }
+        HUB_CONTENT_TYPES.forEach(function (type) {
+          var only = restricts.concat([{ dimension: { type: 'CREATOR_CONTENT_TYPE' }, inValues: [type] }]);
+          keys['engaged_' + type] = query(prefix + type + '_engaged', { dimensions: [{ type: 'DAY' }], range: days.range, restricts: only, currency: ctx.currency });
+          keys['raw_' + type] = query(prefix + type + '_raw', { dimensions: [{ type: 'DAY' }], range: days.range, restricts: only, currency: ctx.currency, metric: SOURCE_METRIC });
+        });
+        if (entry.params.time_period) periodRanges[hubEntityKey(entry.entity) + '|' + entry.params.time_period] = days.range;
+        plans.push({ kind: 'split', entry: entry, chart: shape.chart, lines: lines, figures: figures, dateIds: days.dateIds, keys: keys });
+        return;
+      }
+
+      var points = hubPoints(shape.chart);
+      if (!points) return;
+      // A chart card is rebuilt whole or not at all. Where the figure above
+      // the chart is written in a way this does not know, redrawing the line
+      // and renaming the card would leave a raw figure captioned as engaged.
+      if (!hubHeadlineMetric(entry.card)) {
+        log('insights: left raw, a chart whose figure this cannot find: ' + String(entry.card.accessibilityId || '?'));
+        return;
+      }
+
+      if (shape.kind === 'realtime') {
+        var step = points.length > 1 ? points[1].domain - points[0].domain : HOUR_MS;
+        // Only an hourly chart on whole hours can be asked for by the hour.
+        if (step !== HOUR_MS || points[0].domain % HOUR_MS !== 0) return;
+        var hours = { kind: 'hours', startMs: points[0].domain, endMs: points[points.length - 1].domain + step };
+        keys.hours = query(prefix + 'hours', { dimensions: [{ type: 'HOUR' }], range: hours, restricts: restricts, currency: ctx.currency });
+        if (!realtimeWindow) realtimeWindow = hours;
+        plans.push({ kind: 'realtime', entry: entry, chart: shape.chart, points: points, keys: keys });
+        return;
+      }
+
+      // A video's chart "since published" plots a running total, a point a
+      // day from the moment it went up and a last one at this moment.
+      if (entry.params.time_period === 'since_publish') {
+        var offsetSecs = hubZoneOffsetSecs(now);
+        var todayStart = startOfToday(offsetSecs);
+        var liveEnd = Math.ceil(now / HOUR_MS) * HOUR_MS;
+        var startMs = points[0].domain;
+        if (now - startMs <= HOURLY_WINDOW_LIMIT_MS) {
+          var liveStart = Math.min(Math.floor(startMs / HOUR_MS) * HOUR_MS, todayStart);
+          keys.hours = query(prefix + 'hours', { dimensions: [{ type: 'HOUR' }], range: { kind: 'hours', startMs: liveStart, endMs: liveEnd }, restricts: restricts, currency: ctx.currency });
+        } else {
+          keys.days = query(prefix + 'days', { dimensions: [{ type: 'DAY' }], range: dayRange(startMs, todayStart, offsetSecs), restricts: restricts, currency: ctx.currency });
+          if (liveEnd > todayStart) {
+            keys.hours = query(prefix + 'hours', { dimensions: [{ type: 'HOUR' }], range: { kind: 'hours', startMs: todayStart, endMs: liveEnd }, restricts: restricts, currency: ctx.currency });
+          }
+        }
+        plans.push({ kind: 'cumulative', entry: entry, chart: shape.chart, points: points, keys: keys, offsetSecs: offsetSecs });
+        return;
+      }
+
+      // Any other period is a point per day, each on its own midnight.
+      var daily = hubDailyRange(points);
+      if (!daily) { log('insights: left raw, a chart that is not drawn a day at a time: ' + String(entry.card.accessibilityId || '?')); return; }
+      var dateIds = daily.dateIds;
+      var first = points[0].domain;
+      var range = daily.range;
+      keys.series = query(prefix + 'series', { dimensions: [{ type: 'DAY' }], range: range, restricts: restricts, currency: ctx.currency });
+
+      // The mark beside the figure judges it against what is usual, and was
+      // made from raw views, so it is only redone where Studio drew one.
+      var headline = hubHeadlineMetric(entry.card);
+      var zone = { restricts: restricts, currency: ctx.currency, offsetSecs: hubDayOffsetSecs(first) };
+      if (headline && headline.icon) {
+        var typicalNode = typicalHistoryNode(prefix + 'typical', zone, range);
+        if (typicalNode) { nodes.push(typicalNode); keys.typical = typicalNode.key; }
+      }
+      if (entry.params.time_period) periodRanges[hubEntityKey(entry.entity) + '|' + entry.params.time_period] = range;
+      plans.push({ kind: 'daily', entry: entry, chart: shape.chart, points: points, dateIds: dateIds, range: range, keys: keys, zone: zone });
+    });
+
+    described.forEach(function (entry, index) {
+      var shape = entry.shape;
+      if (!shape || shape.chart) return;
+      var entity = entry.entity || pageEntity || (currentChannelId() ? { channelId: currentChannelId() } : null);
+      var restricts = entity ? entityRestricts(entity) : null;
+      var narrowed = hubFilterRestricts(entry.params);
+      var list = hubListRows(entry.card);
+      if (!restricts || !narrowed || !list || !list.rows.length) return;
+      restricts = restricts.concat(narrowed);
+      var prefix = 'rv_hub_' + index + '_';
+
+      if (shape.kind === 'snapshot') {
+        // The newest video, named in the first row, with a row per metric
+        // beneath it. Views are the first of those, and the only one that is a
+        // count rather than a rate or a length of time.
+        var videoId = hubItemVideoId(list.rows[0].item);
+        var row = list.rows[1] && list.rows[1].item;
+        var label = row && row.trailingLabel;
+        if (!videoId || !label || typeof label.content !== 'string' || !/\d/.test(label.content) || /[%:]/.test(label.content)) return;
+        // The card counts from the moment the video was published, which is
+        // not in the card, so its query is written once that has been looked
+        // up. A video can have been watched before it was published, and its
+        // whole life would count those views too.
+        var snapshotPlan = {
+          kind: 'snapshot', entry: entry, row: row, videoId: videoId, key: prefix + 'video',
+          channelId: entity.channelId || currentChannelId(),
+          restricts: restricts.concat([{ dimension: { type: 'VIDEO' }, inValues: [videoId] }])
+        };
+        plans.push(snapshotPlan);
+        dated.push(snapshotPlan);
+        return;
+      }
+
+      var rows = [];
+      list.rows.forEach(function (each) {
+        var id = hubItemVideoId(each.item);
+        if (id && each.item.trailingLabel && typeof each.item.trailingLabel.content === 'string') rows.push({ slot: each.slot, item: each.item, videoId: id });
+      });
+      // A list with a row this cannot name would end up half converted.
+      if (!rows.length || rows.length !== list.rows.length) return;
+
+      var range = null;
+      if (shape.kind === 'realtimeList') {
+        var end = Math.ceil(now / HOUR_MS) * HOUR_MS;
+        range = realtimeWindow || { kind: 'hours', startMs: end - HUB_REALTIME_HOURS * HOUR_MS, endMs: end };
+      } else {
+        var period = entry.params.time_period;
+        range = periodRanges[hubEntityKey(entity) + '|' + period] || null;
+        if (!range && HUB_PERIOD_DAYS[period]) {
+          var zoneSecs = hubZoneOffsetSecs(now);
+          var today = startOfToday(zoneSecs);
+          range = dayRange(today - HUB_PERIOD_DAYS[period] * DAY_MS, today, zoneSecs);
+        }
+      }
+      if (!range) { log('insights: left raw, a list over a period this cannot date:', entry.params && entry.params.time_period); return; }
+
+      var ids = rows.map(function (each) { return each.videoId; });
+      var listKey = query(prefix + 'videos', {
+        dimensions: [{ type: 'VIDEO' }],
+        range: range,
+        restricts: restricts.concat([{ dimension: { type: 'VIDEO' }, inValues: ids }]),
+        currency: ctx.currency,
+        limit: Math.max(ids.length, 25)
+      });
+      plans.push({ kind: 'list', entry: entry, holder: list.holder, rows: rows, key: listKey });
+    });
+
+    return { nodes: nodes, plans: plans, cards: cards, dated: dated };
+  }
+
+  // The latest-video card's views, over the video's life since it was
+  // published: the video list dates it, exactly as it does for the ranking,
+  // and the figure is asked for from that hour to this one.
+  function hubSnapshotQueries(plan, ctx) {
+    return Promise.all(plan.dated.map(function (item) {
+      if (!item.channelId) return null;
+      var lookup = { context: ctx.context, headers: ctx.headers, channelId: item.channelId };
+      return fetchPublishTimes(lookup, [item.videoId]).then(function (times) {
+        var published = times && times[item.videoId];
+        if (!published) { log('insights: latest video left raw, it could not be dated'); return null; }
+        return {
+          key: item.key,
+          value: {
+            query: buildQuery({
+              dimensions: [{ type: 'VIDEO' }],
+              range: { kind: 'hours', startMs: Math.floor(published / HOUR_MS) * HOUR_MS, endMs: Math.ceil(Date.now() / HOUR_MS) * HOUR_MS },
+              restricts: item.restricts,
+              currency: ctx.currency,
+              limit: 1
+            })
+          }
+        };
+      });
+    })).then(function (nodes) {
+      nodes = nodes.filter(Boolean);
+      return nodes.length ? runQueries(ctx, nodes) : {};
+    }).catch(function (error) {
+      log('insights: latest video left raw', error);
+      return {};
+    });
+  }
+
+  function hubRewordCaptions(card, label) {
+    if (typeof label !== 'string' || !label) return;
+    hubFind(card.bodyContent, 'basicContentViewModel', true).forEach(function (content) {
+      if (!Array.isArray(content.paragraphs)) return;
+      content.paragraphs.forEach(function (paragraph) {
+        if (!paragraph || typeof paragraph !== 'object') return;
+        Object.keys(paragraph).forEach(function (key) {
+          var holder = paragraph[key];
+          if (holder && typeof holder === 'object' && holder.content === label) hubReword(holder);
+        });
+      });
+    });
+  }
+
+  // Writes a chart by kind of content again: each line from the engaged days
+  // of its own kind, the total beside each name, and the figures a point
+  // shows on hover, which are listed under the same names.
+  function hubApplySplit(item, results, locale) {
+    var chart = item.chart;
+    function days(key) {
+      var table = results[key];
+      var byDate = {};
+      if (table.labels) for (var i = 0; i < table.labels.length; i++) byDate[String(table.labels[i])] = Number(table.values[i]);
+      return item.dateIds.map(function (id) { return Object.prototype.hasOwnProperty.call(byDate, id) ? byDate[id] : 0; });
+    }
+    var rawByType = {};
+    HUB_CONTENT_TYPES.forEach(function (type) { rawByType[type] = days(item.keys['raw_' + type]); });
+    var drawn = item.lines.map(function (line) { return line.map(function (point) { return point.measure || 0; }); });
+    var kinds = hubMatchSeries(drawn, rawByType);
+    if (!kinds) return false;
+
+    var tallest = 0;
+    var byLabel = {};
+    item.lines.forEach(function (line, at) {
+      var values = days(item.keys['engaged_' + kinds[at]]);
+      var byDomain = {};
+      var total = 0;
+      line.forEach(function (point, index) {
+        hubSetMeasure(point, values[index]);
+        byDomain[point.domain] = values[index];
+        total += values[index];
+        if (values[index] > tallest) tallest = values[index];
+      });
+      byLabel[chart.series[at].label] = byDomain;
+      var figure = item.figures[at].value;
+      hubSetText(figure, hubFormat(total, hubStyle(figure.content), locale));
+    });
+
+    hubRescaleAxis(chart.primaryMeasureAxis, tallest, locale);
+    if (Array.isArray(chart.dataHovercards)) {
+      chart.dataHovercards.forEach(function (entry) {
+        if (!entry) return;
+        hubFind(entry.hovercard, 'listItemViewModel').forEach(function (row) {
+          var name = row.title && row.title.content;
+          var holder = row.trailingLabel;
+          if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(byLabel, name)) return;
+          var value = byLabel[name][entry.domainValue];
+          if (value === undefined || !holder || typeof holder.content !== 'string') return;
+          var before = holder.content;
+          var after = hubFormat(value, hubStyle(before), locale);
+          hubSetText(holder, after);
+          if (typeof entry.accessibilityLabel === 'string') entry.accessibilityLabel = entry.accessibilityLabel.split(name + ': ' + before).join(name + ': ' + after);
+        });
+        if (typeof entry.accessibilityLabel === 'string') entry.accessibilityLabel = hubRewordText(entry.accessibilityLabel);
+      });
+    }
+
+    delete chart.rangeSeries;
+    var header = hubHeader(item.entry.card);
+    if (header) hubReword(header.headline);
+    if (typeof chart.accessibilityLabel === 'string') chart.accessibilityLabel = hubRewordText(chart.accessibilityLabel);
+    return true;
+  }
+
+  // Writes one chart card again from a list of values, one per point.
+  function hubApplyChart(item, values, figure, locale) {
+    var card = item.entry.card;
+    var chart = item.chart;
+    var byDomain = {};
+    item.points.forEach(function (point, index) {
+      hubSetMeasure(point, values[index]);
+      byDomain[point.domain] = values[index];
+    });
+
+    var headline = hubHeadlineMetric(card);
+    if (headline) hubSetText(headline.value, hubFormat(figure, hubStyle(headline.value.content), locale));
+
+    var tallest = 0;
+    values.forEach(function (value) { if (value > tallest) tallest = value; });
+    hubRescaleAxis(chart.primaryMeasureAxis, tallest, locale);
+    hubRewriteHovercards(chart, function (domain) { return byDomain[domain]; }, locale);
+
+    // A band of what is typical, drawn behind the line from raw views.
+    delete chart.rangeSeries;
+
+    var header = hubHeader(card);
+    if (header) hubReword(header.headline);
+    // A small tile has no header and is named in its body instead, in the
+    // same word its line is.
+    if (chart.series[0]) hubRewordCaptions(card, chart.series[0].label);
+    if (chart.series[0] && typeof chart.series[0].label === 'string') chart.series[0].label = hubRewordText(chart.series[0].label);
+    if (typeof chart.accessibilityLabel === 'string') chart.accessibilityLabel = hubRewordText(chart.accessibilityLabel);
+    return headline;
+  }
+
+  // The mark beside the figure, redone from the channel's own engaged history
+  // exactly as the typical range is on the other screens. Whatever else the
+  // server attached to the figure described raw views, so it goes.
+  function hubApplyComparison(headline, figure, typical, locale) {
+    if (!headline) return;
+    var tooltip = headline.iconTooltip && headline.iconTooltip.tooltipViewModel && headline.iconTooltip.tooltipViewModel.tooltipText;
+    Object.keys(headline).forEach(function (key) {
+      if (key !== 'value' && key !== 'valueSize') delete headline[key];
+    });
+    if (!typical) return;
+
+    var lower = typical.typicalRange.lowerBound;
+    var upper = typical.typicalRange.upperBound;
+    var verdict = figure > upper ? 'up' : figure < lower ? 'down' : 'typical';
+    headline.icon = { sources: [{ customImageSource: { youtubeIconSource: { clientResource: { icon: HUB_ICONS[verdict] } } } }] };
+    headline.iconColorToken = {
+      ytSysColorBaselineReference: verdict === 'down' ? 'YT_SYS_COLOR_BASELINE_REFERENCE_TEXT_SECONDARY' : 'YT_SYS_COLOR_BASELINE_REFERENCE_THEMED_GREEN'
+    };
+    // The sentence is only written again in the one wording it is known in.
+    if (verdict === 'typical' && typeof tooltip === 'string' && /^About the same as the usual /.test(tooltip)) {
+      headline.iconTooltip = {
+        tooltipViewModel: { tooltipText: 'About the same as the usual ' + hubFormat(lower, 'compact', locale) + ' – ' + hubFormat(upper, 'compact', locale) }
+      };
+    }
+  }
+
+  function applyHub(plan, results, ctx) {
+    var locale = hubLocale(ctx);
+    var changed = false;
+    var done = [];
+    var left = [];
+
+    plan.plans.forEach(function (item) {
+      var name = String(item.entry.card.accessibilityId || item.kind);
+      function answeredAll(keys) {
+        return Object.keys(keys).every(function (part) { return part === 'typical' || !!results[keys[part]]; });
+      }
+
+      if (item.kind === 'daily') {
+        var series = results[item.keys.series];
+        if (!series) { left.push(name); return; }
+        var byDate = {};
+        if (series.labels) for (var s = 0; s < series.labels.length; s++) byDate[String(series.labels[s])] = Number(series.values[s]);
+        var daily = item.dateIds.map(function (id) { return Object.prototype.hasOwnProperty.call(byDate, id) ? byDate[id] : 0; });
+        var total = daily.reduce(function (a, b) { return a + b; }, 0);
+        var headline = hubApplyChart(item, daily, total, locale);
+        var history = item.keys.typical ? results[item.keys.typical] : null;
+        hubApplyComparison(headline, total, history ? typicalFromHistory(history, item.zone, item.range) : null, locale);
+        done.push(name);
+        changed = true;
+        return;
+      }
+
+      if (item.kind === 'split') {
+        if (!answeredAll(item.keys)) { left.push(name); return; }
+        if (!hubApplySplit(item, results, locale)) {
+          log('insights: left raw, the lines of a chart by kind of content could not be told apart: ' + name);
+          left.push(name);
+          return;
+        }
+        done.push(name);
+        changed = true;
+        return;
+      }
+
+      if (item.kind === 'realtime') {
+        var hourly = results[item.keys.hours];
+        if (!hourly) { left.push(name); return; }
+        var byHour = {};
+        if (hourly.labels) for (var h = 0; h < hourly.labels.length; h++) byHour[String(Number(hourly.labels[h]))] = Number(hourly.values[h]);
+        var bars = item.points.map(function (point) { return Object.prototype.hasOwnProperty.call(byHour, point.domain) ? byHour[point.domain] : 0; });
+        hubApplyChart(item, bars, bars.reduce(function (a, b) { return a + b; }, 0), locale);
+        done.push(name);
+        changed = true;
+        return;
+      }
+
+      if (item.kind === 'cumulative') {
+        if (!answeredAll(item.keys)) { left.push(name); return; }
+        // The same buckets and the same running total as a since-published
+        // chart on the other screens, so the two pages agree.
+        var buckets = collectBuckets({ keys: item.keys, cumulative: true }, results, { offsetSecs: item.offsetSecs });
+        var sum = buckets.reduce(function (a, bucket) { return a + bucket.value; }, 0);
+        var datums = item.points.map(function (point) { return { x: point.domain, y: 0 }; });
+        fillSeries(datums, buckets, true);
+        if (datums.length) datums[datums.length - 1].y = sum;
+        hubApplyComparison(hubApplyChart(item, datums.map(function (datum) { return Math.round(datum.y); }), sum, locale), sum, null, locale);
+        done.push(name);
+        changed = true;
+        return;
+      }
+
+      if (item.kind === 'snapshot') {
+        var lifetime = results[item.key];
+        if (!lifetime) { left.push(name); return; }
+        var views = 0;
+        if (lifetime.labels) for (var v = 0; v < lifetime.labels.length; v++) if (String(lifetime.labels[v]) === item.videoId) views = Number(lifetime.values[v]);
+        var label = item.row.trailingLabel;
+        hubSetText(label, hubFormat(views, hubStyle(label.content), locale));
+        hubReword(item.row.title);
+        done.push(name);
+        changed = true;
+        return;
+      }
+
+      if (item.kind === 'list') {
+        var answer = results[item.key];
+        if (!answer) { left.push(name); return; }
+        var byVideo = {};
+        if (answer.labels) for (var a = 0; a < answer.labels.length; a++) byVideo[String(answer.labels[a])] = Number(answer.values[a]);
+        item.rows.forEach(function (row) {
+          row.value = Object.prototype.hasOwnProperty.call(byVideo, row.videoId) ? byVideo[row.videoId] : 0;
+          var trailing = row.item.trailingLabel;
+          hubSetText(trailing, hubFormat(row.value, hubStyle(trailing.content), locale));
+        });
+
+        // The list is a ranking, so it is put in the order the engaged
+        // figures give. Whether a row has a rule beneath it belongs to its
+        // place in the list rather than to the video, so that stays put.
+        var slots = item.rows.map(function (row) { return row.slot; });
+        var rules = item.rows.map(function (row) { return row.item.hasDividerBelow; });
+        var ordered = item.rows.map(function (row, index) { return { row: row, index: index }; });
+        ordered.sort(function (x, y) { return y.row.value - x.row.value || x.index - y.index; });
+        ordered.forEach(function (each, position) {
+          var model = each.row.item;
+          if (rules[position] === undefined) delete model.hasDividerBelow;
+          else model.hasDividerBelow = rules[position];
+          item.holder[slots[position]] = { listItemViewModel: model };
+        });
+
+        var header = hubHeader(item.entry.card);
+        if (header) hubReword(header.sublabel);
+        done.push(name);
+        changed = true;
+      }
+    });
+
+    log('insights converted', { cards: done, left: left });
+    return changed;
+  }
+
+  function convertHub(payload, ctx) {
+    var plan = planHub(payload, ctx);
+    if (debugEnabled()) {
+      log('insights cards: ' + plan.cards.map(function (card) { return String(card.accessibilityId || '?'); }).join(', '));
+    }
+    if (!plan.nodes.length && !plan.dated.length) return Promise.resolve(false);
+    var asked = plan.nodes.length ? runQueries(ctx, plan.nodes) : Promise.resolve({});
+    return Promise.all([asked, hubSnapshotQueries(plan, ctx)]).then(function (both) {
+      var results = both[0];
+      Object.keys(both[1]).forEach(function (key) { results[key] = both[1][key]; });
+      return applyHub(plan, results, ctx);
+    });
+  }
+
+  /* -------------------------------------------------------- reading fetch */
+
+  var nativeFetch = typeof window.fetch === 'function' ? window.fetch : null;
+
+  function fetchUrl(input) {
+    if (typeof input === 'string') return input;
+    if (input && typeof input.url === 'string') return input.url;
+    return input === undefined || input === null ? '' : String(input);
+  }
+
+  // A request body arrives as text, as bytes or as a blob, and Studio sends
+  // its own compressed.
+  function fetchBodyText(body, encoding) {
+    if (typeof body === 'string') return Promise.resolve(body);
+    if (typeof Blob === 'function' && body instanceof Blob) {
+      return body.arrayBuffer().then(function (buffer) { return fetchBodyText(buffer, encoding); });
+    }
+    if (!(body instanceof ArrayBuffer) && !ArrayBuffer.isView(body)) return Promise.resolve(null);
+    if (/gzip/i.test(encoding || '')) {
+      if (typeof DecompressionStream !== 'function' || typeof Response !== 'function' || typeof Blob !== 'function') return Promise.resolve(null);
+      return new Response(new Blob([body]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+    }
+    if (typeof TextDecoder !== 'function') return Promise.resolve(null);
+    return Promise.resolve(new TextDecoder().decode(body));
+  }
+
+  function pageContext() {
+    try {
+      if (window.ytcfg && typeof window.ytcfg.get === 'function') return window.ytcfg.get('INNERTUBE_CONTEXT') || null;
+    } catch (e) { /* not available on this page */ }
+    return null;
+  }
+
+  // What a query of this extension's own needs from the request it rides
+  // behind: the headers that sign it in, and the context naming the channel
+  // being worked on. Both are read from a copy taken before the request goes
+  // out, since sending it uses the body up.
+  function fetchRequestInfo(input, init) {
+    var headers = {};
+    function take(source) {
+      if (!source) return;
+      if (Array.isArray(source)) source.forEach(function (pair) { headers[String(pair[0]).toLowerCase()] = pair[1]; });
+      else if (typeof source.forEach === 'function') source.forEach(function (value, name) { headers[String(name).toLowerCase()] = value; });
+      else Object.keys(source).forEach(function (name) { headers[name.toLowerCase()] = source[name]; });
+    }
+
+    var isRequest = !!input && typeof input === 'object' && typeof input.clone === 'function';
+    if (isRequest) take(input.headers);
+    if (init) take(init.headers);
+
+    var encoding = headers['content-encoding'] || '';
+    var body;
+    try {
+      if (init && init.body !== undefined && init.body !== null) body = fetchBodyText(init.body, encoding);
+      else if (isRequest) body = input.clone().arrayBuffer().then(function (buffer) { return fetchBodyText(buffer, encoding); });
+      else body = Promise.resolve(null);
+    } catch (e) { body = Promise.resolve(null); }
+
+    // The extension's query has a body of its own, sent as plain JSON.
+    delete headers['content-encoding'];
+    delete headers['content-length'];
+    headers['content-type'] = 'application/json';
+
+    var context = body.then(function (text) {
+      if (!text) return null;
+      var parsed = JSON.parse(text);
+      return parsed && parsed.context ? parsed.context : null;
+    }).catch(function () { return null; }).then(function (found) { return found || pageContext(); });
+
+    return { headers: headers, context: context };
+  }
+
+  // A response can only be read once, so the page is handed a new one carrying
+  // the rewritten body and everything else the original said about itself.
+  function rebuildResponse(response, text) {
+    var headers = new Headers(response.headers);
+    headers.delete('content-length');
+    headers.delete('content-encoding');
+    var rebuilt = new Response(text, { status: response.status, statusText: response.statusText, headers: headers });
+    ['url', 'redirected', 'type'].forEach(function (name) {
+      try { Object.defineProperty(rebuilt, name, { configurable: true, value: response[name] }); } catch (e) { /* keeps its own */ }
+    });
+    return rebuilt;
+  }
+
+  // Resolves with the response the page should read: rewritten if the cards in
+  // it were converted, and the one Studio sent in every other case - a body
+  // that is not an Insights page, a query that failed, an error in here, or a
+  // conversion still running when the deadline passes.
+  function convertFetched(response, info) {
+    if (!response || !response.ok || typeof response.clone !== 'function') return Promise.resolve(response);
+    if (typeof Response !== 'function' || typeof Headers !== 'function') return Promise.resolve(response);
+
+    var copy;
+    try { copy = response.clone(); } catch (e) { return Promise.resolve(response); }
+
+    return new Promise(function (resolve) {
+      var settled = false;
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      }
+      var timer = setTimeout(function () {
+        log('insights: still converting at the deadline, page served as Studio sent it');
+        finish(response);
+      }, HUB_DEADLINE_MS);
+
+      copy.text().then(function (text) {
+        if (text.indexOf(HUB_MARKER) === -1) return response;
+        var payload = JSON.parse(text);
+        return info.context.then(function (context) {
+          if (!context) { log('insights: left raw, the request carried no context to ask with'); return response; }
+          var ctx = { context: context, headers: info.headers, currency: 'USD', offsetSecs: 0 };
+          return convertHub(payload, ctx).then(function (changed) {
+            return changed ? rebuildResponse(response, JSON.stringify(payload)) : response;
+          });
+        });
+      }).then(finish, function (error) {
+        fault('insights conversion failed: ' + error);
+        finish(response);
+      });
+    });
+  }
+
+  if (nativeFetch) {
+    window.fetch = function (input, init) {
+      // Fail open, exactly as the request patch does: anything unexpected in
+      // here ends with Studio's own request and Studio's own response.
+      var info = null;
+      try {
+        if (enabled() && !skipped('insights') && fetchUrl(input).indexOf(BROWSE_PATH) !== -1) info = fetchRequestInfo(input, init);
+      } catch (error) {
+        log('could not read a fetch request, leaving it alone', error);
+        info = null;
+      }
+
+      var pending = nativeFetch.apply(this, arguments);
+      if (!info) return pending;
+      return pending.then(function (response) {
+        try { return convertFetched(response, info); }
+        catch (error) { fault('insights conversion threw: ' + error); return response; }
+      });
+    };
+  }
+
   /* -------------------------------------------------------------- patches */
 
   XMLHttpRequest.prototype.open = function (method, url) {
@@ -2582,7 +3624,8 @@
     log('not handled: ' + path);
   }
 
-  // Only watched, never patched: fetch is left exactly as Studio found it.
+  // Only watched here. fetch is read for one address alone, the Insights
+  // overview's, and a request to any other goes out as Studio wrote it.
   if (typeof PerformanceObserver === 'function') {
     try {
       new PerformanceObserver(function (list) {
